@@ -1,0 +1,4 @@
+interface:
+  display_name: "rem Memory"
+  short_description: "Safely manage rem CLI memory vaults"
+  default_prompt: "Use $rem-memory to inspect the active rem vault and safely record this decision."

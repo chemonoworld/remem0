@@ -64,15 +64,29 @@ If the vault already has uncommitted files during init, pass
 
 ## Local Installation
 
-Install `rem` as a user-level command with:
+Install the `rem` binary plus the shared `rem-memory` skill for Claude Code and
+Codex with:
 
 ```sh
-./scripts/install-local.sh
+./scripts/install.sh
 ```
 
-This installs to `$HOME/.cargo/bin/rem`, which must be on `PATH`. See
-[Local Deployment](docs/local-deployment.md) for install, update, PATH, and
-uninstall instructions.
+The installer deploys to `$HOME/.cargo/bin/rem`,
+`${CLAUDE_CONFIG_DIR:-$HOME/.claude}/skills/rem-memory`, and
+`${CODEX_HOME:-$HOME/.codex}/skills/rem-memory`. Existing different skill
+content is preserved unless `--force` is explicitly supplied.
+
+Install one component when needed:
+
+```sh
+./scripts/install-local.sh          # binary only
+./scripts/install-claude-skill.sh   # Claude Code skill only
+./scripts/install-codex-skill.sh    # Codex skill only
+```
+
+The Cargo binary directory must be on `PATH`. See
+[Local Deployment](docs/local-deployment.md) for dry-run, update, verification,
+PATH, and uninstall instructions.
 
 ## Commands
 
@@ -285,6 +299,7 @@ cargo run -- profile show
 cargo fmt --check
 cargo check
 cargo test
+./tests/install.sh
 ```
 
 On Unix hosts with `expect` installed, `cargo test` also runs a real PTY
