@@ -487,15 +487,31 @@ pub struct CommitArgs {
 
 #[derive(Debug, Args)]
 pub struct SearchArgs {
-    #[arg(long)]
+    #[arg(
+        long,
+        conflicts_with_all = ["bm25", "vector", "all", "mode"]
+    )]
     pub grep: bool,
-    #[arg(long)]
+    #[arg(
+        long,
+        conflicts_with_all = ["grep", "vector", "all", "mode"]
+    )]
     pub bm25: bool,
-    #[arg(long)]
+    #[arg(
+        long,
+        conflicts_with_all = ["grep", "bm25", "all", "mode"]
+    )]
     pub vector: bool,
-    #[arg(long)]
+    #[arg(
+        long,
+        conflicts_with_all = ["grep", "bm25", "vector", "mode"]
+    )]
     pub all: bool,
-    #[arg(long, value_enum)]
+    #[arg(
+        long,
+        value_enum,
+        conflicts_with_all = ["grep", "bm25", "vector", "all"]
+    )]
     pub mode: Option<SearchMode>,
     #[arg(value_name = "QUERY")]
     pub query: Vec<String>,

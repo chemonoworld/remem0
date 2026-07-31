@@ -730,7 +730,7 @@ rem commit --non-interactive \
 
       <section id="search">
         <p class="eyebrow">06 · retrieval</p>
-        <h2>Grep, BM25, auto 검색</h2>
+        <h2>Grep, BM25, vector, hybrid 검색</h2>
         <p class="section-lead">검색 결과는 tab-separated <code>id, memory_type, source, title, score, path</code>입니다. default search mode는 config의 <code>default-search</code>이며, 명령에서 mode flag를 주면 그것이 우선합니다.</p>
         <div class="grid two">
           <article class="panel">
@@ -738,6 +738,7 @@ rem commit --non-interactive \
             <pre><code>rem search "Markdown"
 rem search --grep "exact local scan"
 rem search --bm25 "SQLite"
+rem search --vector "orchestraton"
 rem search --all "decision"
 rem search --mode auto "project context"</code></pre>
             <p class="muted">explicit mode option: <code>--grep</code>, <code>--bm25</code>, <code>--vector</code>, <code>--all</code>, <code>--mode auto|grep|bm25|vector|all</code>.</p>
@@ -748,8 +749,8 @@ rem search --mode auto "project context"</code></pre>
               <dt><code>grep</code></dt><dd>active Markdown memory의 title, body, tag를 case-insensitive하게 직접 scan합니다.</dd>
               <dt><code>bm25</code></dt><dd>SQLite FTS5 index를 사용합니다. index가 없으면 <code>rem rebuild</code>가 필요합니다.</dd>
               <dt><code>auto</code></dt><dd>grep와, 존재하면 BM25를 merge합니다. 기본값입니다.</dd>
-              <dt><code>all</code></dt><dd>현재 버전에서는 grep + 가능한 BM25 merge입니다.</dd>
-              <dt><code>vector</code></dt><dd>CLI value는 있으나 v1에서는 configured되지 않았으므로 오류를 반환합니다.</dd>
+              <dt><code>all</code></dt><dd>grep + BM25 + vector 순위를 reciprocal-rank fusion으로 결합합니다.</dd>
+              <dt><code>vector</code></dt><dd>NFKC 정규화와 전체 Unicode case folding을 적용한 word/bigram/character n-gram TF-IDF cosine index를 사용합니다. 완전 로컬이며 모델 다운로드나 네트워크 호출이 없습니다. 오타와 부분어에는 강하지만 neural semantic synonym 검색은 아닙니다.</dd>
             </dl>
           </article>
         </div>
@@ -869,7 +870,7 @@ rem commit --non-interactive --accept-external -m "sync agent memory"</code></pr
               <li><code>--non-interactive</code>와 policy flag 없이 dirty vault를 mutation하지 않습니다.</li>
               <li><code>--restore-external</code>은 manual/untracked 변경을 버릴 수 있으므로 자동 기본값으로 두지 않습니다.</li>
               <li>Git unmerged conflict를 rem command로 억지로 해결하려 하지 않습니다.</li>
-              <li><code>--vector</code>는 현재 v1에서 구현되어 있지 않습니다.</li>
+              <li>BM25/vector cache가 오래되었거나 누락되면 먼저 <code>rem rebuild</code>를 실행합니다.</li>
             </ul>
           </article>
         </div>
@@ -952,7 +953,7 @@ rem commit --non-interactive --accept-external -m "sync agent memory"</code></pr
               <tr><td>external vault changes detected</td><td>기존 manual / Obsidian / agent 변경이 있음</td><td>interactive면 선택하고, script면 <code>--accept-external</code> 또는 <code>--restore-external</code>을 명시합니다.</td></tr>
               <tr><td>unmerged Git conflict detected</td><td>Git merge/rebase conflict가 아직 해소되지 않음</td><td>Git/editor로 conflict marker를 해결하고 Git conflict를 끝낸 뒤 <code>rem commit --review</code>를 다시 실행합니다.</td></tr>
               <tr><td>reindex produced diagnostics</td><td>malformed frontmatter, duplicate ID, invalid semantic fact, symlinked memory 등</td><td>오류가 가리킨 Markdown을 고친 뒤 다시 실행합니다. transaction mutation은 rollback됩니다.</td></tr>
-              <tr><td>BM25/facts index does not exist</td><td>SQLite cache가 없음 또는 오래됨</td><td><code>rem rebuild</code>를 실행합니다.</td></tr>
+              <tr><td>BM25/vector/facts index does not exist</td><td>SQLite cache가 없음 또는 오래됨</td><td><code>rem rebuild</code>를 실행합니다.</td></tr>
               <tr><td>semantic cache schema missing</td><td>이전 index 또는 cache 손상</td><td><code>rem rebuild</code>로 local cache를 재생성합니다.</td></tr>
               <tr><td>pending transaction journal</td><td>이전 process가 crash 또는 강제 종료</td><td><code>rem doctor</code> 결과를 확인하고 vault recovery 후 <code>rem commit</code>을 재시도합니다.</td></tr>
             </tbody>

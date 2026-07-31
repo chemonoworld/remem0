@@ -1,4 +1,5 @@
 use std::{
+    collections::BTreeSet,
     fs,
     io::Write,
     path::{Path, PathBuf},
@@ -395,9 +396,10 @@ fn color_policy_styles_human_output_without_breaking_pipes() {
     assert!(shown.contains("\u{1b}["));
     assert!(shown.contains("# Color Contract"));
 
-    let error = project.rem_err(&["--color", "always", "search", "--vector", "color"]);
-    assert!(error.contains("\u{1b}["));
-    assert!(error.contains("vector search is not configured"));
+    let vector = project.rem_ok(&["--color", "always", "search", "--vector", "color"]);
+    assert!(vector.contains("\u{1b}["));
+    assert!(vector.contains(id));
+    assert!(vector.contains("vector"));
 }
 
 #[test]
@@ -474,9 +476,10 @@ fn promote_rebuild_search_and_doctor_flow() {
     assert!(doctor.contains(".gitignore excludes .rem/tx/"));
     assert!(doctor.contains("Git remote origin is supported"));
 
-    let vector = project.rem_err(&["search", "--vector", "SQLite"]);
-    assert!(vector.contains("vector search is not configured"));
-    assert!(!vector.contains("Location:"));
+    let vector = project.rem_ok(&["search", "--vector", "SQLite"]);
+    assert!(vector.contains("Search Design"));
+    assert!(vector.contains("\tvector\t"));
+    assert!(!vector.contains("-0.000"));
 }
 
 #[test]
@@ -649,14 +652,22 @@ fn duplicate_memory_ids_are_index_diagnostics_not_rebuild_failures() {
 }
 
 #[test]
-fn bm25_punctuation_only_query_returns_empty_success() {
+fn indexed_search_empty_features_and_no_overlap_return_empty_success() {
     let project = TempProject::new("bm25-punctuation");
     project.init_rem("local");
     project.rem_ok(&["add", "--short", "# Punctuation\nSearch works"]);
     project.rem_ok(&["rebuild"]);
 
-    let output = project.rem_ok(&["search", "--bm25", "!!!"]);
-    assert!(output.trim().is_empty());
+    for mode in ["--bm25", "--vector", "--all"] {
+        let output = project.rem_ok(&["search", mode, "!!! 🧠"]);
+        assert!(
+            output.trim().is_empty(),
+            "{mode} unexpectedly matched punctuation-only query: {output:?}"
+        );
+    }
+
+    let no_overlap = project.rem_ok(&["search", "--vector", "zzzxqvplmokn"]);
+    assert!(no_overlap.trim().is_empty());
 }
 
 #[test]
@@ -670,6 +681,369 @@ fn bm25_multi_term_query_requires_all_terms() {
     let output = project.rem_ok(&["search", "--bm25", "alpha beta"]);
     assert!(output.contains("Alpha Beta"));
     assert!(!output.contains("Alpha Gamma"));
+}
+
+#[test]
+fn bm25_common_term_scores_remain_visible_and_ranked() {
+    let project = TempProject::new("bm25-visible-scores");
+    project.init_rem("local");
+    let frequent = added_id(&project.rem_ok(&[
+        "add",
+        "--short",
+        "# Frequent\ncommon common common filler filler filler filler filler",
+    ]));
+    let single = added_id(&project.rem_ok(&[
+        "add",
+        "--short",
+        "# Single\ncommon filler filler filler filler filler filler filler",
+    ]));
+
+    let rows = search_rows(&project.rem_ok(&["search", "--bm25", "common"]));
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].id, frequent);
+    assert_eq!(rows[1].id, single);
+    assert!(
+        rows[0].score > rows[1].score,
+        "BM25 score formatting hid the ranking difference: {rows:?}"
+    );
+    assert_search_rows_valid(&rows);
+}
+
+#[test]
+fn inactive_memories_do_not_change_bm25_or_vector_corpus_scores() {
+    let project = TempProject::new("inactive-search-corpus");
+    project.init_rem("local");
+    write_memory_fixture(
+        &project.vault.join("memories/short/active-alpha.md"),
+        "active-alpha",
+        "active",
+        "# Active Alpha\ncorpusneedle alpha recovery guidance",
+    );
+    write_memory_fixture(
+        &project.vault.join("memories/short/active-beta.md"),
+        "active-beta",
+        "active",
+        "# Active Beta\ncorpusneedle beta recovery guidance",
+    );
+    project.rem_ok(&["rebuild"]);
+
+    let bm25_before = project.rem_ok(&["search", "--bm25", "corpusneedle recovery"]);
+    let vector_before = project.rem_ok(&["search", "--vector", "corpusneedle recovery"]);
+
+    for index in 0..20 {
+        let id = format!("inactive-distractor-{index:02}");
+        write_memory_fixture(
+            &project.vault.join(format!("archive/{id}.md")),
+            &id,
+            "archived",
+            "# Inactive Distractor\ncorpusneedle corpusneedle recovery recovery distractor",
+        );
+    }
+    project.rem_ok(&["rebuild"]);
+
+    assert_eq!(
+        project.rem_ok(&["search", "--bm25", "corpusneedle recovery"]),
+        bm25_before,
+        "archived memories changed the active BM25 corpus statistics"
+    );
+    assert_eq!(
+        project.rem_ok(&["search", "--vector", "corpusneedle recovery"]),
+        vector_before,
+        "archived memories changed the active vector corpus statistics"
+    );
+}
+
+#[test]
+fn vector_search_handles_typos_unicode_and_is_deterministic() {
+    let project = TempProject::new("vector-ranking");
+    project.init_rem("local");
+    let sqlite = added_id(&project.rem_ok(&[
+        "add",
+        "--long",
+        "--tag",
+        "database",
+        "# SQLite Reliability\nSQLite write ahead logging supports local database backup recovery.",
+    ]));
+    let kubernetes = added_id(&project.rem_ok(&[
+        "add",
+        "--long",
+        "--tag",
+        "cluster",
+        "# Kubernetes Operations\nContainer orchestration rollout health probes and deployment recovery.",
+    ]));
+    let korean = added_id(&project.rem_ok(&[
+        "add",
+        "--short",
+        "--tag",
+        "한글",
+        "# 로컬 검색\n로컬 벡터 검색은 네트워크 없이 동작한다.",
+    ]));
+    let cafe = added_id(&project.rem_ok(&[
+        "add",
+        "--short",
+        "# Café Notes\nRésumé normalization handles naïve Unicode text.",
+    ]));
+
+    let typo_output = project.rem_ok(&["search", "--vector", "kubernets orchestration"]);
+    let typo_rows = search_rows(&typo_output);
+    assert_eq!(
+        typo_rows.first().map(|row| row.id.as_str()),
+        Some(kubernetes.as_str())
+    );
+    assert!(typo_rows.iter().all(|row| row.source == "vector"));
+    assert_search_rows_valid(&typo_rows);
+    assert_eq!(
+        typo_output,
+        project.rem_ok(&["search", "--vector", "kubernets orchestration",]),
+        "vector search must be deterministic across identical runs"
+    );
+
+    let full_width =
+        search_rows(&project.rem_ok(&["search", "--vector", "ＳＱＬＩＴＥ reliability"]));
+    assert_eq!(
+        full_width.first().map(|row| row.id.as_str()),
+        Some(sqlite.as_str())
+    );
+
+    let korean_rows = search_rows(&project.rem_ok(&["search", "--vector", "벡터 검색"]));
+    assert_eq!(
+        korean_rows.first().map(|row| row.id.as_str()),
+        Some(korean.as_str())
+    );
+
+    let decomposed =
+        search_rows(&project.rem_ok(&["search", "--vector", "Cafe\u{301} re\u{301}sume\u{301}"]));
+    assert_eq!(
+        decomposed.first().map(|row| row.id.as_str()),
+        Some(cafe.as_str())
+    );
+}
+
+#[test]
+fn vector_search_case_folds_greek_final_sigma() {
+    let project = TempProject::new("vector-greek-final-sigma");
+    project.init_rem("local");
+    let id = added_id(&project.rem_ok(&[
+        "add",
+        "--short",
+        "# Greek ος\nThe Greek final sigma ος stays searchable.",
+    ]));
+    project.rem_ok(&["rebuild"]);
+
+    let rows = search_rows(&project.rem_ok(&["search", "--vector", "ΟΣ"]));
+    assert_eq!(rows.first().map(|row| row.id.as_str()), Some(id.as_str()));
+    assert_eq!(search_row_by_id(&rows, &id).source, "vector");
+}
+
+#[test]
+fn all_search_fuses_sources_canonically_and_deduplicates_ids() {
+    let project = TempProject::new("hybrid-search");
+    project.init_rem("local");
+    let exact = added_id(&project.rem_ok(&[
+        "add",
+        "--short",
+        "# Hybrid Needle\nhybrid needle exact retrieval anchor",
+    ]));
+    let reordered = added_id(&project.rem_ok(&[
+        "add",
+        "--long",
+        "# Reordered Terms\nmigration plan for a relational database schema",
+    ]));
+    let typo = added_id(&project.rem_ok(&[
+        "add",
+        "--long",
+        "# Kubernetes Operations\ncontainer orchestration rollout health probes",
+    ]));
+
+    let auto = search_rows(&project.rem_ok(&["search", "hybrid needle"]));
+    let auto_exact = search_row_by_id(&auto, &exact);
+    assert_eq!(auto_exact.source, "grep,bm25");
+    assert!(!auto_exact.source.contains("vector"));
+
+    let all = search_rows(&project.rem_ok(&["search", "--all", "hybrid needle"]));
+    assert_eq!(all.iter().filter(|row| row.id == exact).count(), 1);
+    assert_eq!(search_row_by_id(&all, &exact).source, "grep,bm25,vector");
+    assert_search_rows_valid(&all);
+
+    let lexical_vector = search_rows(&project.rem_ok(&["search", "--all", "database migration"]));
+    assert_eq!(
+        search_row_by_id(&lexical_vector, &reordered).source,
+        "bm25,vector"
+    );
+
+    let vector_only = search_rows(&project.rem_ok(&["search", "--all", "kubernets orchestration"]));
+    assert_eq!(
+        vector_only.first().map(|row| row.id.as_str()),
+        Some(typo.as_str())
+    );
+    assert_eq!(search_row_by_id(&vector_only, &typo).source, "vector");
+
+    let ids = all
+        .iter()
+        .map(|row| row.id.as_str())
+        .collect::<BTreeSet<_>>();
+    assert_eq!(
+        ids.len(),
+        all.len(),
+        "hybrid output contained duplicate IDs"
+    );
+}
+
+#[test]
+fn indexed_search_tracks_update_supersede_and_archive_as_active_only() {
+    let project = TempProject::new("search-active-lifecycle");
+    project.init_rem("local");
+    let original = added_id(&project.rem_ok(&[
+        "add",
+        "--short",
+        "# Retired Search\namberfalcon legacy guidance",
+    ]));
+    project.rem_ok(&[
+        "update",
+        &original,
+        "# Retired Search\namberfalcon revised guidance",
+    ]);
+    let replacement = added_id(&project.rem_ok(&[
+        "supersede",
+        &original,
+        "# Current Search\nzephyrquartz replacement guidance",
+    ]));
+
+    for mode in ["--grep", "--bm25", "--vector", "--all"] {
+        let old = project.rem_ok(&["search", mode, "amberfalcon"]);
+        assert!(
+            old.trim().is_empty(),
+            "{mode} exposed superseded memory {original}: {old:?}"
+        );
+
+        let current = search_rows(&project.rem_ok(&["search", mode, "zephyrquartz"]));
+        assert_eq!(current.len(), 1, "unexpected {mode} results: {current:?}");
+        assert_eq!(current[0].id, replacement);
+        let expected_source = match mode {
+            "--grep" => "grep",
+            "--bm25" => "bm25",
+            "--vector" => "vector",
+            "--all" => "grep,bm25,vector",
+            _ => unreachable!(),
+        };
+        assert_eq!(current[0].source, expected_source);
+    }
+
+    project.rem_ok(&["delete", &replacement]);
+    for mode in ["--grep", "--bm25", "--vector", "--all"] {
+        let archived = project.rem_ok(&["search", mode, "zephyrquartz"]);
+        assert!(archived.trim().is_empty(), "{mode} exposed archived memory");
+    }
+    assert_git_clean(&project);
+}
+
+#[test]
+fn every_search_mode_uses_the_canonical_duplicate_winner() {
+    let project = TempProject::new("search-canonical-winner");
+    project.init_rem("local");
+    let id = added_id(&project.rem_ok(&[
+        "add",
+        "--short",
+        "# Canonical Search\nopalbadger canonical body",
+    ]));
+    let canonical_path = project.vault.join(format!("memories/short/{id}.md"));
+    let conflict_path = project
+        .vault
+        .join(format!("memories/short/{id}-sync-conflict.md"));
+    let stale = fs::read_to_string(&canonical_path)
+        .unwrap()
+        .replace("opalbadger", "zqxjvpkm");
+    fs::write(&conflict_path, stale).unwrap();
+    let rebuilt = project.rem_ok(&["rebuild"]);
+    assert!(rebuilt.contains("diagnostics=1"));
+
+    for (mode, expected_source) in [
+        ("--grep", "grep"),
+        ("--bm25", "bm25"),
+        ("--vector", "vector"),
+        ("--all", "grep,bm25,vector"),
+    ] {
+        let fresh = search_rows(&project.rem_ok(&["search", mode, "opalbadger"]));
+        assert_eq!(fresh.len(), 1, "unexpected {mode} winner rows: {fresh:?}");
+        assert_eq!(fresh[0].id, id);
+        assert_eq!(fresh[0].source, expected_source);
+        assert_eq!(Path::new(&fresh[0].path), canonical_path);
+
+        let stale = project.rem_ok(&["search", mode, "zqxjvpkm"]);
+        assert!(
+            stale.trim().is_empty(),
+            "{mode} searched the stale conflict copy: {stale:?}"
+        );
+    }
+}
+
+#[test]
+fn search_mode_options_are_mutually_exclusive() {
+    let project = TempProject::new("search-mode-conflicts");
+    for args in [
+        &["search", "--grep", "--bm25", "needle"][..],
+        &["search", "--mode", "vector", "--all", "needle"][..],
+    ] {
+        let error = project.rem_err(args);
+        assert!(
+            error.contains("cannot be used with"),
+            "unexpected error: {error}"
+        );
+    }
+}
+
+#[test]
+fn explicit_vector_requires_an_index_while_all_degrades_to_grep() {
+    let project = TempProject::new("vector-missing-index");
+    project.init_rem("local");
+    let id = added_id(&project.rem_ok(&[
+        "add",
+        "--short",
+        "# Missing Vector Cache\nmissingcachetoken remains searchable",
+    ]));
+    fs::remove_file(project.vault.join(".rem/cache/index.sqlite")).unwrap();
+
+    let vector = project.rem_err(&["search", "--vector", "missingcachetoken"]);
+    assert!(vector.contains("index"));
+    assert!(vector.contains("rem rebuild"));
+
+    let all = project.rem(&["search", "--all", "missingcachetoken"]);
+    assert!(all.status.success());
+    let rows = search_rows(&String::from_utf8(all.stdout).unwrap());
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].id, id);
+    assert_eq!(rows[0].source, "grep");
+    assert!(String::from_utf8_lossy(&all.stderr).contains("rem rebuild"));
+}
+
+#[test]
+fn bm25_and_vector_limit_identical_ties_by_id() {
+    let project = TempProject::new("search-top-fifty");
+    project.init_rem("local");
+    for index in 0..55 {
+        let id = format!("bulk-{index:03}");
+        write_memory_fixture(
+            &project.vault.join(format!("memories/short/{id}.md")),
+            &id,
+            "active",
+            "# Bulk Tie\nbulkneedle identical ranking payload",
+        );
+    }
+    project.rem_ok(&["rebuild"]);
+    let expected = (0..50)
+        .map(|index| format!("bulk-{index:03}"))
+        .collect::<Vec<_>>();
+
+    for mode in ["--bm25", "--vector"] {
+        let rows = search_rows(&project.rem_ok(&["search", mode, "bulkneedle"]));
+        assert_eq!(rows.len(), 50, "{mode} did not enforce top-50");
+        assert_eq!(
+            rows.iter().map(|row| row.id.clone()).collect::<Vec<_>>(),
+            expected,
+            "{mode} tie order was not deterministic by ID"
+        );
+        assert_search_rows_valid(&rows);
+    }
 }
 
 #[test]
@@ -709,6 +1083,12 @@ fn default_search_config_is_honored() {
     let output = project.rem_ok(&["search", "needle-config-mode"]);
     assert!(output.contains("\tbm25\t"));
     assert!(!output.contains("\tgrep,bm25\t"));
+
+    project.rem_ok(&["config", "set", "default-search", "vector"]);
+    let output = project.rem_ok(&["search", "needle-config-mode"]);
+    let rows = search_rows(&output);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].source, "vector");
 
     let error = project.rem_err(&["config", "set", "default-search", "nonsense"]);
     assert!(error.contains("invalid search mode"));
@@ -751,6 +1131,59 @@ fn auto_search_and_doctor_degrade_when_index_is_corrupt() {
 
     let doctor = project.rem_ok(&["doctor"]);
     assert!(doctor.contains("index is unreadable"));
+}
+
+#[test]
+fn doctor_detects_missing_and_equal_count_wrong_bm25_rows() {
+    let project = TempProject::new("doctor-bm25-integrity");
+    project.init_rem("local");
+    let first = added_id(&project.rem_ok(&[
+        "add",
+        "--short",
+        "# First Indexed Memory\nfirstintegritytoken",
+    ]));
+    let second = added_id(&project.rem_ok(&[
+        "add",
+        "--short",
+        "# Second Indexed Memory\nsecondintegritytoken",
+    ]));
+    project.rem_ok(&["rebuild"]);
+    let index_path = project.vault.join(".rem/cache/index.sqlite");
+
+    let conn = rusqlite::Connection::open(&index_path).unwrap();
+    assert_eq!(
+        conn.execute("DELETE FROM memories_fts WHERE id = ?1", [&first])
+            .unwrap(),
+        1
+    );
+    drop(conn);
+    assert_doctor_requires_bm25_rebuild(&project.rem_ok(&["doctor"]));
+
+    project.rem_ok(&["rebuild"]);
+    let conn = rusqlite::Connection::open(&index_path).unwrap();
+    assert_eq!(
+        conn.execute("DELETE FROM memories_fts WHERE id = ?1", [&first])
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        conn.execute(
+            "INSERT INTO memories_fts (id, title, body, tags, scope, kind)
+             SELECT id, title, body, tags, scope, kind
+             FROM memories_fts WHERE id = ?1",
+            [&second],
+        )
+        .unwrap(),
+        1
+    );
+    let fts_count = conn
+        .query_row("SELECT COUNT(*) FROM memories_fts", [], |row| {
+            row.get::<_, usize>(0)
+        })
+        .unwrap();
+    assert_eq!(fts_count, 2, "fixture must preserve the expected row count");
+    drop(conn);
+    assert_doctor_requires_bm25_rebuild(&project.rem_ok(&["doctor"]));
 }
 
 #[test]
@@ -2995,6 +3428,62 @@ fn mutations_refuse_symlinked_memory_files() {
 
 #[cfg(unix)]
 #[test]
+fn search_never_follows_symlinked_memory_files_or_directories() {
+    {
+        let project = TempProject::new("search-symlinked-memory");
+        project.init_rem("local");
+        let target = project.root.join("outside-memory.md");
+        write_memory_fixture(
+            &target,
+            "outside-memory",
+            "active",
+            "# Outside Memory\noutsidesecretfile must stay outside",
+        );
+        let link = project.vault.join("memories/short/outside-memory.md");
+        symlink(&target, &link).unwrap();
+
+        for mode in ["--grep", "--all"] {
+            let output = project.rem(&["search", mode, "outsidesecretfile"]);
+            assert!(
+                output.status.success(),
+                "unexpected {mode} failure: {output:?}"
+            );
+            let stdout = String::from_utf8(output.stdout).unwrap();
+            assert!(!stdout.contains("outside-memory"));
+            assert!(!stdout.contains("outsidesecretfile"));
+            assert!(String::from_utf8_lossy(&output.stderr).contains("symlink"));
+        }
+    }
+
+    {
+        let project = TempProject::new("search-symlinked-directory");
+        project.init_rem("local");
+        let outside = project.root.join("outside-short");
+        fs::create_dir(&outside).unwrap();
+        write_memory_fixture(
+            &outside.join("outside-directory.md"),
+            "outside-directory",
+            "active",
+            "# Outside Directory\noutsidesecretdirectory must stay outside",
+        );
+        let short = project.vault.join("memories/short");
+        fs::remove_dir(&short).unwrap();
+        symlink(&outside, &short).unwrap();
+
+        for mode in ["--grep", "--all"] {
+            let output = project.rem(&["search", mode, "outsidesecretdirectory"]);
+            assert!(
+                !output.status.success(),
+                "{mode} followed a symlinked directory"
+            );
+            assert!(!String::from_utf8_lossy(&output.stdout).contains("outside-directory"));
+            assert!(String::from_utf8_lossy(&output.stderr).contains("symlinked memory directory"));
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
 fn mutations_refuse_symlinked_vault_directories() {
     let project = TempProject::new("symlinked-vault-directory");
     project.init_rem("local");
@@ -3673,6 +4162,89 @@ fn concurrent_mutations_never_clobber_a_successful_transaction() {
         fs::read_dir(project.vault.join(".rem/tx")).unwrap().count(),
         0
     );
+}
+
+#[derive(Clone, Debug)]
+struct SearchRow {
+    id: String,
+    memory_type: String,
+    source: String,
+    title: String,
+    score: f64,
+    path: String,
+}
+
+fn search_rows(output: &str) -> Vec<SearchRow> {
+    output
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| {
+            let columns = line.split('\t').collect::<Vec<_>>();
+            assert_eq!(
+                columns.len(),
+                6,
+                "search row must contain six TSV columns: {line:?}"
+            );
+            SearchRow {
+                id: columns[0].to_string(),
+                memory_type: columns[1].to_string(),
+                source: columns[2].to_string(),
+                title: columns[3].to_string(),
+                score: columns[4]
+                    .parse()
+                    .unwrap_or_else(|err| panic!("invalid search score {:?}: {err}", columns[4])),
+                path: columns[5].to_string(),
+            }
+        })
+        .collect()
+}
+
+fn search_row_by_id<'a>(rows: &'a [SearchRow], id: &str) -> &'a SearchRow {
+    rows.iter()
+        .find(|row| row.id == id)
+        .unwrap_or_else(|| panic!("missing search result {id:?} in {rows:?}"))
+}
+
+fn assert_search_rows_valid(rows: &[SearchRow]) {
+    let mut ids = BTreeSet::new();
+    for row in rows {
+        assert!(!row.id.is_empty());
+        assert!(matches!(row.memory_type.as_str(), "short" | "long"));
+        assert!(!row.source.is_empty());
+        assert!(!row.title.is_empty());
+        assert!(row.score.is_finite() && row.score >= 0.0);
+        assert!(row.path.ends_with(".md"));
+        assert!(
+            ids.insert(row.id.as_str()),
+            "duplicate search ID: {}",
+            row.id
+        );
+    }
+    for pair in rows.windows(2) {
+        assert!(
+            pair[0].score >= pair[1].score,
+            "search scores are not descending: {rows:?}"
+        );
+    }
+}
+
+fn assert_doctor_requires_bm25_rebuild(output: &str) {
+    assert!(
+        !output.contains("BM25 cache ready"),
+        "doctor misreported a corrupted BM25 cache as ready: {output}"
+    );
+    assert!(output.contains("BM25 cache"));
+    assert!(output.contains("rem rebuild"));
+}
+
+fn write_memory_fixture(path: &Path, id: &str, status: &str, body: &str) {
+    fs::write(
+        path,
+        format!(
+            "---\nid: {id}\ntype: short\nscope: project\nkind: note\nstatus: {status}\ncreated_at: 1\nupdated_at: 1\ntags: [fixture]\ntitle: null\nsource: fixture\nsource_id: {id}\nagent: null\nsession: null\nconfidence: 1.0\npromoted_from: null\nsupersedes: []\n---\n{body}\n"
+        ),
+    )
+    .unwrap();
 }
 
 fn assert_git_clean(project: &TempProject) {

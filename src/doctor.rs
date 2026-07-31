@@ -1,8 +1,12 @@
 use std::{fmt, fs, path::Path};
 
 use color_eyre::eyre::Result;
+use rusqlite::OpenFlags;
 
-use crate::{config::StorageMode, conflict, index, semantic, transaction, workspace::Workspace};
+use crate::{
+    config::StorageMode, conflict, index, search, semantic, transaction, vector,
+    workspace::Workspace,
+};
 
 #[derive(Clone, Debug)]
 pub struct DoctorFinding {
@@ -58,6 +62,30 @@ pub fn run(workspace: &Workspace, _storage: StorageMode) -> Result<Vec<DoctorFin
                     "index is unreadable; run `rem rebuild`: {err}"
                 )));
             }
+        }
+        match search_index_info(workspace) {
+            Ok(Some(info)) => findings.push(ok(format!(
+                "BM25 cache ready active_documents={}",
+                info.active_documents
+            ))),
+            Ok(None) => findings.push(warn(
+                "BM25 cache schema missing or stale; run `rem rebuild`".to_string(),
+            )),
+            Err(err) => findings.push(warn(format!(
+                "BM25 cache is unreadable; run `rem rebuild`: {err}"
+            ))),
+        }
+        match vector_index_info(workspace) {
+            Ok(Some(info)) => findings.push(ok(format!(
+                "vector cache ready tokenizer={} active_documents={} terms={}",
+                info.tokenizer_version, info.active_documents, info.terms
+            ))),
+            Ok(None) => findings.push(warn(
+                "vector cache schema missing; run `rem rebuild`".to_string(),
+            )),
+            Err(err) => findings.push(warn(format!(
+                "vector cache is unreadable; run `rem rebuild`: {err}"
+            ))),
         }
         match semantic_counts(workspace) {
             Ok(Some((entities, episodes, facts))) => findings.push(ok(format!(
@@ -122,6 +150,19 @@ pub fn run(workspace: &Workspace, _storage: StorageMode) -> Result<Vec<DoctorFin
     }
 
     Ok(findings)
+}
+
+fn search_index_info(workspace: &Workspace) -> Result<Option<search::SearchIndexInfo>> {
+    let conn = rusqlite::Connection::open_with_flags(
+        workspace.index_path(),
+        OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )?;
+    search::inspect(&conn)
+}
+
+fn vector_index_info(workspace: &Workspace) -> Result<Option<vector::VectorIndexInfo>> {
+    let conn = rusqlite::Connection::open(workspace.index_path())?;
+    vector::inspect(&conn)
 }
 
 fn semantic_counts(workspace: &Workspace) -> Result<Option<(usize, usize, usize)>> {

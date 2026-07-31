@@ -8,8 +8,9 @@ plus local/coding agents.
 - Markdown is the canonical source of truth.
 - Git is the canonical transaction boundary. Every configured vault must be the
   root of a Git working tree with a GitHub or GitLab `origin` remote.
-- SQLite FTS5/BM25 is a rebuildable vault-local cache. Memory mutations rebuild
-  the cache inside the same transaction before Git commit.
+- SQLite FTS5/BM25 plus deterministic local TF-IDF vector search form a
+  rebuildable vault-local cache. Memory mutations rebuild both indexes inside
+  the same transaction before Git commit.
 - The same SQLite cache also stores a derived temporal semantic graph MVP:
   source episodes, entities, facts, source links, and a small controlled
   relation ontology. Rebuild also derives deterministic, non-blocking conflict
@@ -100,6 +101,8 @@ cargo run -- commit --message "sync manual vault edits"
 cargo run -- rebuild
 cargo run -- search "Markdown"
 cargo run -- search --bm25 "SQLite"
+cargo run -- search --vector "orchestraton"
+cargo run -- search --all "local retrieval"
 cargo run -- facts --entity User
 cargo run -- facts --at 2025-04-01
 cargo run -- conflict list
@@ -210,14 +213,25 @@ gone before Git commit. `--accept-external`, `--restore-external`, and
 with the unresolved conflict count and reports a clear state after resolution.
 Semantic conflicts remain non-blocking for ordinary commits.
 
-Duplicate memory IDs, sync-conflict copies, entity resolution, vector/LLM
-similarity, and automatic conflict decisions remain future semantic-review
-work. Git unmerged states must still be resolved with Git/editor tooling before
-`rem commit`.
+Duplicate memory IDs and sync-conflict copies are diagnosed with one canonical
+search winner. Entity resolution, neural/LLM similarity, and automatic
+conflict decisions remain future semantic-review work. Git unmerged states
+must still be resolved with Git/editor tooling before `rem commit`.
 
 `rem search` uses the configured `default-search` mode when no explicit search
-flag is provided. Explicit BM25 search requires a current index; run
-`cargo run -- rebuild` for a local cache refresh without creating a Git commit.
+flag is provided. `auto` combines direct grep with BM25, while `all` combines
+grep, BM25, and vector rankings using reciprocal-rank fusion. Explicit BM25 and
+vector search require a current index; run `cargo run -- rebuild` for a local
+cache refresh without creating a Git commit.
+
+Vector search is fully local and deterministic: it uses NFKC-normalized,
+full-Unicode-case-folded word, adjacent-word, and character n-gram features
+with active-memory TF-IDF cosine ranking. It handles context-sensitive case
+forms, width variants, partial words, inflections, and many typos without a
+model download or network call. It is intentionally a lexical vector backend,
+not a neural embedding model: unrelated synonyms and cross-language concepts
+are not inferred. Vector results are retrieval candidates only and never drive
+conflict resolution or memory mutations.
 
 Semantic facts are derived from explicit Markdown body directives:
 

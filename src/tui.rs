@@ -85,8 +85,8 @@ const SEARCH_OPTIONS: &[PickerOption] = &[
     },
     PickerOption {
         value: "vector",
-        help: "Unavailable in v1",
-        enabled: false,
+        help: "Search the local vector index",
+        enabled: true,
     },
     PickerOption {
         value: "all",
@@ -1376,7 +1376,7 @@ mod tests {
     }
 
     #[test]
-    fn default_search_picker_skips_unavailable_vector_option() {
+    fn default_search_picker_selects_vector_option() {
         let (store, root) = temp_store("vector-option");
         let mut app = ConfigApp::new(AppConfig::default(), store.path().to_path_buf());
         select_field(&mut app, Field::DefaultSearch);
@@ -1385,8 +1385,12 @@ mod tests {
         app.handle_key(key(KeyCode::Down), &store);
         app.handle_key(key(KeyCode::Down), &store);
 
-        assert_eq!(app.picker.as_ref().unwrap().selected_option().value, "all");
-        assert_eq!(app.config.default_search, "auto");
+        assert_eq!(
+            app.picker.as_ref().unwrap().selected_option().value,
+            "vector"
+        );
+        app.handle_key(key(KeyCode::Enter), &store);
+        assert_eq!(app.config.default_search, "vector");
         let _ = fs::remove_dir_all(root);
     }
 }

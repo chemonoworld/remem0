@@ -9,7 +9,7 @@ use std::{
 use color_eyre::eyre::{Result, WrapErr};
 use rusqlite::{Connection, params};
 
-use crate::{conflict, memory, semantic, workspace::Workspace};
+use crate::{conflict, memory, search, semantic, vector, workspace::Workspace};
 
 pub fn rebuild(workspace: &Workspace) -> Result<RebuildReport> {
     fs::create_dir_all(workspace.cache_dir())
@@ -150,6 +150,7 @@ pub fn rebuild_to_path(workspace: &Workspace, index_path: &Path) -> Result<Rebui
             }
         }
     }
+    let vector_report = vector::rebuild(&conn, &indexed_memories)?;
     semantic::validate_no_duplicate_fact_ids(&conn)?;
     let mut conflicts = conflict::detect_current(&indexed_memories, &extractions)?;
     for diagnostic in conflict::apply_acceptances(workspace, &mut conflicts)? {
@@ -167,6 +168,8 @@ pub fn rebuild_to_path(workspace: &Workspace, index_path: &Path) -> Result<Rebui
         semantic_episodes,
         semantic_facts,
         semantic_conflicts,
+        vector_documents: vector_report.active_documents,
+        vector_terms: vector_report.terms,
         index_path: index_path.display().to_string(),
     })
 }
@@ -236,15 +239,6 @@ CREATE TABLE memories (
   supersedes TEXT
 );
 
-CREATE VIRTUAL TABLE memories_fts USING fts5(
-  id UNINDEXED,
-  title,
-  body,
-  tags,
-  scope,
-  kind
-);
-
 CREATE TABLE diagnostics (
   path TEXT NOT NULL,
   severity TEXT NOT NULL,
@@ -252,6 +246,8 @@ CREATE TABLE diagnostics (
 );
 "#,
     )?;
+    search::create_schema(conn)?;
+    vector::create_schema(conn)?;
     semantic::create_schema(conn)?;
     conflict::create_schema(conn)?;
     Ok(())
@@ -286,18 +282,7 @@ fn insert_memory(conn: &Connection, memory: &memory::Memory) -> Result<()> {
             memory.metadata.supersedes.join(","),
         ],
     )?;
-    conn.execute(
-        "INSERT INTO memories_fts (id, title, body, tags, scope, kind)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-        params![
-            &memory.metadata.id,
-            memory.title(),
-            &memory.body,
-            memory.metadata.tags.join(" "),
-            memory.metadata.scope.to_string(),
-            memory.metadata.kind.to_string(),
-        ],
-    )?;
+    search::insert_fts(conn, memory)?;
     Ok(())
 }
 
@@ -330,5 +315,7 @@ pub struct RebuildReport {
     pub semantic_episodes: usize,
     pub semantic_facts: usize,
     pub semantic_conflicts: usize,
+    pub vector_documents: usize,
+    pub vector_terms: usize,
     pub index_path: String,
 }

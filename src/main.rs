@@ -12,6 +12,7 @@ mod search;
 mod semantic;
 mod transaction;
 mod tui;
+mod vector;
 mod workspace;
 
 use std::{env, fs, path::Path, process::Command as ProcessCommand};
@@ -325,7 +326,7 @@ fn run() -> Result<()> {
                     ),
                     (result.source, Tone::Source),
                     (result.title, Tone::Title),
-                    (format!("{:.3}", result.score), Tone::Number),
+                    (format_search_score(result.score), Tone::Number),
                     (result.path, Tone::Path),
                 ]));
             }
@@ -410,7 +411,7 @@ fn run() -> Result<()> {
             output::line(output::action(
                 "rebuilt",
                 format!(
-                    "{} {} {} {} {} {} {}",
+                    "{} {} {} {} {} {} {} {} {}",
                     output::paint(&report.index_path, Tone::Path),
                     output::key_value("indexed", report.indexed, Tone::Number),
                     output::key_value("diagnostics", report.diagnostics, Tone::Number),
@@ -421,7 +422,9 @@ fn run() -> Result<()> {
                         "semantic_conflicts",
                         report.semantic_conflicts,
                         Tone::Number
-                    )
+                    ),
+                    output::key_value("vector_documents", report.vector_documents, Tone::Number),
+                    output::key_value("vector_terms", report.vector_terms, Tone::Number)
                 ),
                 Tone::Success,
             ));
@@ -478,6 +481,14 @@ fn run() -> Result<()> {
             Ok(())
         }
         Command::Config { command } => run_config_command(store, command),
+    }
+}
+
+fn format_search_score(score: f64) -> String {
+    if score != 0.0 && score.abs() < 0.001 {
+        format!("{score:.6}")
+    } else {
+        format!("{score:.3}")
     }
 }
 
@@ -1265,4 +1276,16 @@ fn print_config(config: &AppConfig) -> Result<()> {
     output::toml(&toml::to_string_pretty(config)?);
     output::line("");
     Ok(())
+}
+
+#[cfg(test)]
+mod main_tests {
+    use super::format_search_score;
+
+    #[test]
+    fn search_scores_keep_small_nonzero_values_visible() {
+        assert_eq!(format_search_score(1.0), "1.000");
+        assert_eq!(format_search_score(0.000_415), "0.000415");
+        assert_eq!(format_search_score(0.0), "0.000");
+    }
 }
