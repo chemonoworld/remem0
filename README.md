@@ -3,6 +3,8 @@
 `rem` is a local-first Markdown memory CLI for a human-readable second brain
 plus local/coding agents.
 
+The active, intentionally small development backlog is in [TODO.md](TODO.md).
+
 ## Model
 
 - Markdown is the canonical source of truth.
@@ -28,7 +30,11 @@ plus local/coding agents.
   policies/
   inbox/
   archive/
-  conflicts/       # tracked conflict decisions
+  conflicts/
+    batches/<batch-id>/
+      batch.md
+      items/<conflict-id>.md
+    history/<conflict-id>/<event-id>.md
   .rem/
     cache/
     tx/
@@ -60,7 +66,8 @@ mutate a symlinked memory because Git would only record the link, not its target
 content.
 If the vault already has uncommitted files during init, pass
 `--accept-external` to include them in the initialization commit or
-`--restore-external` to discard them first.
+`--restore-external --approve-restore-external init:<exact-vault-root>` to
+discard them first. Restore approval is bound to the exact command and target.
 
 ## Local Installation
 
@@ -121,8 +128,14 @@ cargo run -- facts --entity User
 cargo run -- facts --at 2025-04-01
 cargo run -- conflict list
 cargo run -- conflict show <conflict-id-or-prefix>
-cargo run -- conflict accept <conflict-id-or-prefix> --reason "intentional alternatives"
-cargo run -- conflict resolve <conflict-id-or-prefix> --keep <memory-or-fact-id>
+cargo run -- conflict batch create --all-open
+cargo run -- conflict batch recommend <batch-id> --file recommendations.toml
+cargo run -- conflict batch review <batch-id>
+cargo run -- conflict batch status <batch-id>
+cargo run -- conflict batch plan <batch-id>
+cargo run -- conflict batch apply <batch-id> --approve <review-digest>
+cargo run -- conflict history
+cargo run -- recover
 cargo run -- doctor
 ```
 
@@ -155,12 +168,27 @@ must instead be entered on an actual new line.
 `rem commit` validates pending Markdown changes, rebuilds SQLite through a temp
 index, atomically replaces the local cache, and creates one Git commit. In
 non-interactive scripts, use `--accept-external` to include existing manual
-changes or `--restore-external` to discard them.
+changes. Destructive restore additionally requires
+`--approve-restore-external commit:<exact-vault-root>`. Externally changed
+critical memories require one exact `--approve-critical commit:<memory-id>` per
+source, including when a critical tag was removed or the file was deleted.
+
+Approval tokens are exact and non-transferable:
+
+| Operation | Required token |
+| --- | --- |
+| hard delete | `--approve-hard-delete <exact-memory-id>` |
+| direct critical mutation | `--approve-critical <command>:<exact-memory-id>` |
+| restore external changes | `--approve-restore-external <command>:<exact-target>` |
+| commit external critical changes | one `--approve-critical commit:<exact-memory-id>` per source |
+
+A critical hard delete requires both its hard-delete and critical tokens.
 
 Only one `rem` transaction may run against a vault at a time. A competing
 command fails without writing and reports `.rem/tx/active.lock`. If a crashed
-process leaves that lock behind, run `rem doctor`, confirm that no `rem`
-process is still using the vault, and only then remove the stale lock.
+process leaves a lock or journal behind, run `rem recover`. Recovery validates
+the process owner, journal phase, original HEAD, exact commit trailer and parent
+before it rolls back or completes; do not remove transaction files manually.
 
 ### Explicit memory actions
 
@@ -201,36 +229,88 @@ exclusive-current fact contradictions; these conflicts do not block commits.
 window, confidence, and source line needed to make a decision. `conflicts` is a
 visible alias for `conflict`.
 
-`rem conflict accept <id>` records an intentional keep-both decision in tracked
-`conflicts/<id>.md`. Accepted conflicts are hidden from the default list and
-visible with `conflict list --all`. The decision is tied to an exact evidence
-hash: changed members or facts automatically reopen the same conflict. Running
-`accept` again accepts the new evidence; resolving the conflict removes the
-decision file.
+Conflict handling is asynchronous and human-decided. `batch create --all-open`
+freezes the current open queue. An LLM or agent may import a strict TOML
+recommendation manifest, but recommendations cannot populate human or final
+approval fields and never make a batch ready. `batch review` requires a real
+terminal and an explicit choice for every item; blank input, piped input,
+blanket acceptance, and deferred unreviewed items remain unready. Intrinsic
+source risk and LLM-advisory risk are stored separately; their effective review
+order is `critical`, `uncertain`, then `normal`. Every tier follows the same
+per-item human rule. The TTY check is an interaction guard, not human
+authentication; agents must not synthesize a pseudo-terminal to impersonate the
+reviewer.
 
-Resolution is explicit and transactional:
+Keep a recommendation manifest in a regular file outside the active vault so it
+cannot become unrelated transaction input. Remove it after import. Its complete
+shape is:
 
-- For `exact-active-duplicate`, pass the memory ID to retain with `--keep`.
+```toml
+version = 1
+batch_id = "batch-sha256-..."
+recommended_by = "agent-name"
+
+[[recommendations]]
+conflict_id = "conflict-sha256-..."
+evidence_hash = "evidence-sha256-..."
+decision = "keep-both"
+reason = "advisory explanation"
+risk = "uncertain" # normal | uncertain | critical
+```
+
+After review, `batch plan` prints every selected action and a SHA-256 review
+digest. `batch apply --approve <exact-digest>` revalidates every item before the
+first source write, applies the complete batch in one durable transaction and
+one Git commit, and is a no-op when the same applied digest is retried. Changed
+evidence, tags, members, decisions, or overlapping new conflicts invalidate the
+plan. Unrelated new conflicts stay queued for the next batch.
+
+Before apply, a reviewer can correct an existing choice with
+`batch review <batch-id> --revisit <conflict-id-or-prefix>`. The prior human
+decision stays in append-only history, the human revision increases, and a new
+digest must be planned and approved. Choosing `defer` while revisiting cancels
+that revisit and keeps the prior decision.
+
+Available human decisions are lossless:
+
+- For `exact-active-duplicate`, choose the memory ID with `keep <id>`.
   Every other active member is moved to `archive/` in one Git commit.
-- For `exclusive-current-conflict`, pass the fact ID whose object should remain
+- For `exclusive-current-conflict`, choose the fact ID whose object should remain
   current. Facts supporting the same normalized object remain current;
   competing facts receive `expired_at` writeback in their source Markdown.
-- `--at <time>` selects the expiration instant for semantic facts and defaults
-  to now. Unix and ISO sources may coexist; one instant is rendered in each
-  fact's existing time format. Future instants and non-positive validity
-  intervals are rejected and fully rolled back.
+- An explicit historical time closes competing current facts. Unix and ISO
+  sources may coexist; future instants and non-positive validity intervals are
+  rejected and fully rolled back.
+- `keep-both` records intentional alternatives without changing either source.
 
-Resolve refreshes the conflict from Markdown after external-change policy has
-run, then requires strict reindexing to prove that the selected conflict is
-gone before Git commit. `--accept-external`, `--restore-external`, and
-`--non-interactive` use the same policy as other mutations. `rem doctor` warns
-with the unresolved conflict count and reports a clear state after resolution.
-Semantic conflicts remain non-blocking for ordinary commits.
+Every frozen source ID, body hash, provenance hash, and fact claim is retained
+in content-addressed Markdown history. Duplicate losers are archived, temporal
+claims remain available through historical queries, and any referenced memory
+is permanently ineligible for `delete --hard`. Every commit still reachable
+from the local refs is checked, so ledger tampering within retained reachable
+history fails strict rebuild and commit. Removing or rewriting all refs that
+retain that history is outside this local check's trust boundary.
+`rem conflict history [id]` reads this ledger without depending on SQLite.
+Legacy keep-both files that predate source references remain readable. If such a
+record cannot be tied to an applied batch with the exact accepted evidence,
+`delete --hard` fails closed for the vault until an operator-assisted,
+Git-backed migration identifies the original members.
+
+`rem conflict accept` and `rem conflict resolve` remain interactive one-item
+compatibility wrappers. They stage a human decision only; source memories do
+not change until the resulting batch digest is explicitly approved and applied.
+Batch commands never accept external-change or non-interactive mutation flags.
+Semantic conflicts remain non-blocking for ordinary writes and commits.
 
 Duplicate memory IDs and sync-conflict copies are diagnosed with one canonical
-search winner. Entity resolution, neural/LLM similarity, and automatic
-conflict decisions remain future semantic-review work. Git unmerged states
-must still be resolved with Git/editor tooling before `rem commit`.
+search winner. Git unmerged states must still be resolved with Git/editor
+tooling before `rem commit`.
+
+The conflict digest never authorizes destructive maintenance. `delete --hard`,
+direct changes to `critical` memories, and `--restore-external` use the separate
+exact approvals described above. CLI-internal LLM inference, blanket semantic
+blocking, and external graph databases remain non-goals. See [TODO.md](TODO.md)
+for remaining work and test gates.
 
 `rem search` uses the configured `default-search` mode when no explicit search
 flag is provided. `auto` combines direct grep with BM25, while `all` combines
@@ -296,13 +376,13 @@ cargo run -- profile show
 ## Tests
 
 ```sh
-cargo fmt --check
-cargo check
-cargo test
-./tests/install.sh
+cargo fmt --all -- --check
+cargo check --all-targets --locked --offline
+cargo clippy --all-targets --locked --offline -- -D warnings
+cargo test --all-targets --locked --offline -- --test-threads=1
+bash tests/install.sh
 ```
 
-On Unix hosts with `expect` installed, `cargo test` also runs a real PTY
-regression for the first-run Configure flow, including the root finder, option
-pickers, and uppercase `S` save shortcut. The test reports a skip when that
-system PTY helper is unavailable.
+On Unix hosts with `expect` or util-linux `script` installed, `cargo test` also
+runs real PTY regressions for Configure and conflict review. A test reports a
+skip when its system PTY helper is unavailable.

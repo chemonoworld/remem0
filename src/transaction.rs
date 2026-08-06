@@ -8,12 +8,68 @@ use std::{
 };
 
 use color_eyre::eyre::{Result, WrapErr, eyre};
+use serde::{Deserialize, Serialize};
 
 use crate::{
     index,
     output::{self, Tone},
     workspace::{self, Workspace},
 };
+
+const JOURNAL_VERSION: u32 = 1;
+const JOURNAL_FILE: &str = "journal.toml";
+const ACTIVE_LOCK_FILE: &str = "active.lock";
+const RECOVERY_LOCK_FILE: &str = "recovery.lock";
+const TRANSACTION_TRAILER: &str = "Rem-Transaction";
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RecoveryAction {
+    RolledBack,
+    Completed,
+    ClearedStaleLock,
+}
+
+impl std::fmt::Display for RecoveryAction {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(match self {
+            Self::RolledBack => "rolled-back",
+            Self::Completed => "completed",
+            Self::ClearedStaleLock => "cleared-stale-lock",
+        })
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RecoveryOutcome {
+    pub transaction_id: String,
+    pub action: RecoveryAction,
+    pub commit_id: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+enum TransactionPhase {
+    Prepared,
+    Mutated,
+    Indexed,
+    Committed,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+struct TransactionJournal {
+    version: u32,
+    transaction_id: String,
+    phase: TransactionPhase,
+    head_before: Option<String>,
+    symbolic_head_before: Option<String>,
+    snapshot_files: Vec<String>,
+    index_snapshot: bool,
+    staging_snapshot: bool,
+    lock_owner: String,
+    expected_tree: Option<String>,
+    commit_id: Option<String>,
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ExternalChangePolicy {
@@ -171,6 +227,12 @@ pub fn run_mutation_with_message_checked<T>(
         }
     };
 
+    if let Err(err) = tx.set_phase(TransactionPhase::Mutated, None) {
+        tx.rollback()?;
+        return Err(err);
+    }
+    crash_at_failpoint("after-mutation");
+
     let report = match tx.reindex_strict() {
         Ok(report) => report,
         Err(err) => {
@@ -223,12 +285,49 @@ pub fn dry_run(workspace: &Workspace) -> Result<DryRunReport> {
     })
 }
 
+pub fn with_consistent_read<T>(
+    workspace: &Workspace,
+    read: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    validate_git_vault(workspace.root())?;
+    let _lock = TransactionLock::acquire(workspace)?;
+    fail_if_pending_transaction_journals(workspace)?;
+    workspace.ensure_layout()?;
+    read()
+}
+
 pub fn rebuild_index(workspace: &Workspace) -> Result<index::RebuildReport> {
     validate_git_vault(workspace.root())?;
     let _lock = TransactionLock::acquire(workspace)?;
     fail_if_pending_transaction_journals(workspace)?;
     workspace.ensure_layout()?;
-    index::rebuild(workspace)
+    let temp_path = index::temp_index_path(workspace, "rebuild-strict");
+    let result = (|| {
+        let report = index::rebuild_to_path(workspace, &temp_path)?;
+        if report.diagnostics > 0 {
+            let details = index::diagnostic_messages(&temp_path)?.join("\n");
+            return Err(eyre!(
+                "reindex produced {} diagnostics; existing index was preserved:\n{}",
+                report.diagnostics,
+                details
+            ));
+        }
+        fs::rename(&temp_path, workspace.index_path()).wrap_err_with(|| {
+            format!(
+                "failed to replace {} with {}",
+                workspace.index_path().display(),
+                temp_path.display()
+            )
+        })?;
+        Ok(index::RebuildReport {
+            index_path: workspace.index_path().display().to_string(),
+            ..report
+        })
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temp_path);
+    }
+    result
 }
 
 pub fn validate_git_vault(root: &Path) -> Result<GitInfo> {
@@ -282,12 +381,623 @@ pub fn pending_transactions(workspace: &Workspace) -> Result<Vec<PathBuf>> {
         fs::read_dir(&tx_dir).wrap_err_with(|| format!("failed to read {}", tx_dir.display()))?
     {
         let path = entry?.path();
-        if path.is_dir() || path.file_name().is_some_and(|name| name == "active.lock") {
-            pending.push(path);
-        }
+        pending.push(path);
     }
     pending.sort();
     Ok(pending)
+}
+
+pub fn recover(workspace: &Workspace) -> Result<Option<RecoveryOutcome>> {
+    validate_git_vault(workspace.root())?;
+    ensure_transaction_root(workspace)?;
+
+    let pending = pending_transaction_journals(workspace)?;
+    if pending.len() > 1 {
+        let paths = pending
+            .iter()
+            .map(|path| path.display().to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Err(eyre!(
+            "multiple transaction journals require manual inspection before recovery: {paths}"
+        ));
+    }
+
+    let Some(tx_dir) = pending.into_iter().next() else {
+        let active_path = workspace.tx_dir().join(ACTIVE_LOCK_FILE);
+        let recovery_path = workspace.tx_dir().join(RECOVERY_LOCK_FILE);
+        if !active_path.exists() && !recovery_path.exists() {
+            return Ok(None);
+        }
+        let mut recovery_lock = RecoveryLock::acquire(workspace)?;
+        clear_stale_active_lock(workspace, None)?;
+        recovery_lock.release()?;
+        return Ok(Some(RecoveryOutcome {
+            transaction_id: "stale-lock".to_string(),
+            action: RecoveryAction::ClearedStaleLock,
+            commit_id: None,
+        }));
+    };
+
+    let journal = load_journal(&tx_dir)?;
+    validate_recovery_journal(workspace, &tx_dir, &journal)?;
+    let mut recovery_lock = RecoveryLock::acquire(workspace)?;
+    clear_stale_active_lock(workspace, Some(&journal.lock_owner))?;
+
+    let outcome = match journal.phase {
+        TransactionPhase::Committed => complete_recovery(workspace, &tx_dir, &journal),
+        TransactionPhase::Prepared | TransactionPhase::Mutated | TransactionPhase::Indexed => {
+            rollback_recovery(workspace, &tx_dir, &journal)
+        }
+    }?;
+    recovery_lock.release()?;
+    Ok(Some(outcome))
+}
+
+fn complete_recovery(
+    workspace: &Workspace,
+    tx_dir: &Path,
+    journal: &TransactionJournal,
+) -> Result<RecoveryOutcome> {
+    let head = current_head(workspace.root())?;
+    match journal.commit_id.as_deref() {
+        Some(commit_id) => {
+            if head.as_deref() != Some(commit_id) {
+                return Err(eyre!(
+                    "committed transaction {} expected HEAD {commit_id}, found {}; refusing recovery",
+                    journal.transaction_id,
+                    head.as_deref().unwrap_or("<unborn>")
+                ));
+            }
+            if !is_exact_transaction_commit(workspace.root(), journal, commit_id)? {
+                return Err(eyre!(
+                    "HEAD {commit_id} is not the exact commit for transaction {}; refusing recovery",
+                    journal.transaction_id
+                ));
+            }
+        }
+        None if head == journal.head_before => {}
+        None => {
+            return Err(eyre!(
+                "no-commit transaction {} expected unchanged HEAD {}, found {}; refusing recovery",
+                journal.transaction_id,
+                journal.head_before.as_deref().unwrap_or("<unborn>"),
+                head.as_deref().unwrap_or("<unborn>")
+            ));
+        }
+    }
+
+    let remaining = git_status(workspace.root())?;
+    if !remaining.is_empty() {
+        let paths = remaining
+            .iter()
+            .map(GitStatusEntry::display_path)
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Err(eyre!(
+            "committed transaction {} has post-commit worktree changes ({paths}); refusing recovery",
+            journal.transaction_id
+        ));
+    }
+
+    rebuild_index_for_recovery(workspace)?;
+    remove_transaction_dir(workspace, tx_dir)?;
+    Ok(RecoveryOutcome {
+        transaction_id: journal.transaction_id.clone(),
+        action: RecoveryAction::Completed,
+        commit_id: journal.commit_id.clone(),
+    })
+}
+
+fn rollback_recovery(
+    workspace: &Workspace,
+    tx_dir: &Path,
+    journal: &TransactionJournal,
+) -> Result<RecoveryOutcome> {
+    let head = current_head(workspace.root())?;
+    if head != journal.head_before {
+        let Some(commit_id) = head.as_deref() else {
+            return Err(eyre!(
+                "transaction {} expected HEAD {}, found an unborn HEAD; refusing recovery",
+                journal.transaction_id,
+                journal.head_before.as_deref().unwrap_or("<unborn>")
+            ));
+        };
+        if !is_exact_transaction_commit(workspace.root(), journal, commit_id)? {
+            return Err(eyre!(
+                "HEAD {commit_id} is not the exact in-flight commit for transaction {}; refusing recovery",
+                journal.transaction_id
+            ));
+        }
+        restore_head_from_journal(workspace.root(), journal)?;
+    }
+
+    unstage_all(workspace.root())?;
+    let snapshot_files = journal
+        .snapshot_files
+        .iter()
+        .cloned()
+        .collect::<BTreeSet<_>>();
+    restore_snapshot(workspace.root(), &tx_dir.join("snapshot"), &snapshot_files)?;
+    restore_index_from_journal(workspace, tx_dir, journal.index_snapshot)?;
+    unstage_all(workspace.root())?;
+    restore_staging_from_journal(workspace.root(), tx_dir, journal.staging_snapshot)?;
+
+    if current_head(workspace.root())? != journal.head_before {
+        return Err(eyre!(
+            "transaction {} rollback did not restore its original HEAD",
+            journal.transaction_id
+        ));
+    }
+    remove_transaction_dir(workspace, tx_dir)?;
+    Ok(RecoveryOutcome {
+        transaction_id: journal.transaction_id.clone(),
+        action: RecoveryAction::RolledBack,
+        commit_id: None,
+    })
+}
+
+fn persist_journal(tx_dir: &Path, journal: &TransactionJournal) -> Result<()> {
+    let raw =
+        toml::to_string_pretty(journal).wrap_err("failed to serialize transaction journal")?;
+    atomic_write_synced(&tx_dir.join(JOURNAL_FILE), raw.as_bytes()).wrap_err_with(|| {
+        format!(
+            "failed to persist transaction journal in {}",
+            tx_dir.display()
+        )
+    })
+}
+
+fn load_journal(tx_dir: &Path) -> Result<TransactionJournal> {
+    let metadata = fs::symlink_metadata(tx_dir)
+        .wrap_err_with(|| format!("failed to inspect transaction journal {}", tx_dir.display()))?;
+    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        return Err(eyre!(
+            "transaction journal path {} must be a regular directory",
+            tx_dir.display()
+        ));
+    }
+    let path = tx_dir.join(JOURNAL_FILE);
+    let metadata = fs::symlink_metadata(&path)
+        .wrap_err_with(|| format!("missing transaction journal {}", path.display()))?;
+    if metadata.file_type().is_symlink() || !metadata.is_file() {
+        return Err(eyre!(
+            "transaction journal {} must be a regular file",
+            path.display()
+        ));
+    }
+    let raw = fs::read_to_string(&path)
+        .wrap_err_with(|| format!("failed to read transaction journal {}", path.display()))?;
+    toml::from_str(&raw)
+        .wrap_err_with(|| format!("failed to parse transaction journal {}", path.display()))
+}
+
+fn validate_recovery_journal(
+    workspace: &Workspace,
+    tx_dir: &Path,
+    journal: &TransactionJournal,
+) -> Result<()> {
+    if journal.version != JOURNAL_VERSION {
+        return Err(eyre!(
+            "transaction {} uses unsupported journal version {}",
+            journal.transaction_id,
+            journal.version
+        ));
+    }
+    validate_transaction_id(&journal.transaction_id)?;
+    let directory_id = tx_dir
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| eyre!("transaction journal directory name must be valid UTF-8"))?;
+    if directory_id != journal.transaction_id {
+        return Err(eyre!(
+            "transaction journal directory {directory_id:?} does not match transaction_id {:?}",
+            journal.transaction_id
+        ));
+    }
+    if tx_dir.parent() != Some(workspace.tx_dir().as_path()) {
+        return Err(eyre!(
+            "transaction journal {} is outside the configured transaction directory",
+            tx_dir.display()
+        ));
+    }
+    LockOwner::parse(&journal.lock_owner)
+        .wrap_err("transaction journal contains an invalid lock owner")?;
+    validate_optional_git_oid(journal.head_before.as_deref(), "head_before")?;
+    validate_optional_git_oid(journal.expected_tree.as_deref(), "expected_tree")?;
+    validate_optional_git_oid(journal.commit_id.as_deref(), "commit_id")?;
+    if let Some(reference) = journal.symbolic_head_before.as_deref()
+        && (!reference.starts_with("refs/") || reference.chars().any(char::is_control))
+    {
+        return Err(eyre!(
+            "transaction {} has an invalid symbolic Git reference",
+            journal.transaction_id
+        ));
+    }
+    match journal.phase {
+        TransactionPhase::Committed => {}
+        _ if journal.commit_id.is_some() => {
+            return Err(eyre!(
+                "transaction {} records a commit before the committed phase",
+                journal.transaction_id
+            ));
+        }
+        _ => {}
+    }
+
+    let snapshot_files = journal
+        .snapshot_files
+        .iter()
+        .cloned()
+        .collect::<BTreeSet<_>>();
+    if snapshot_files.len() != journal.snapshot_files.len() {
+        return Err(eyre!(
+            "transaction {} journal contains duplicate snapshot paths",
+            journal.transaction_id
+        ));
+    }
+    let snapshot_dir = tx_dir.join("snapshot");
+    let snapshot_metadata = fs::symlink_metadata(&snapshot_dir).wrap_err_with(|| {
+        format!(
+            "transaction {} is missing its snapshot directory",
+            journal.transaction_id
+        )
+    })?;
+    if snapshot_metadata.file_type().is_symlink() || !snapshot_metadata.is_dir() {
+        return Err(eyre!(
+            "transaction {} snapshot path must be a regular directory",
+            journal.transaction_id
+        ));
+    }
+    for label in &snapshot_files {
+        validate_snapshot_label(label)?;
+        validate_regular_path_parents(&snapshot_dir, Path::new(label))?;
+        let source = snapshot_dir.join(label);
+        let metadata = fs::symlink_metadata(&source).wrap_err_with(|| {
+            format!(
+                "transaction {} snapshot is missing {label:?}",
+                journal.transaction_id
+            )
+        })?;
+        if !metadata.is_file() && !metadata.file_type().is_symlink() {
+            return Err(eyre!(
+                "transaction {} snapshot entry {label:?} is not a file or symlink",
+                journal.transaction_id
+            ));
+        }
+    }
+    validate_snapshot_flag(
+        tx_dir,
+        "index.sqlite.snapshot",
+        journal.index_snapshot,
+        &journal.transaction_id,
+    )?;
+    validate_snapshot_flag(
+        tx_dir,
+        "staged.patch",
+        journal.staging_snapshot,
+        &journal.transaction_id,
+    )?;
+    Ok(())
+}
+
+fn validate_regular_path_parents(root: &Path, relative: &Path) -> Result<()> {
+    let mut current = root.to_path_buf();
+    let mut components = relative.components().peekable();
+    while let Some(Component::Normal(component)) = components.next() {
+        if components.peek().is_none() {
+            break;
+        }
+        current.push(component);
+        let metadata = fs::symlink_metadata(&current)
+            .wrap_err_with(|| format!("failed to inspect snapshot parent {}", current.display()))?;
+        if metadata.file_type().is_symlink() || !metadata.is_dir() {
+            return Err(eyre!(
+                "transaction snapshot parent {} must be a regular directory",
+                current.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_snapshot_flag(
+    tx_dir: &Path,
+    name: &str,
+    expected: bool,
+    transaction_id: &str,
+) -> Result<()> {
+    let path = tx_dir.join(name);
+    match fs::symlink_metadata(&path) {
+        Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_file() => Err(eyre!(
+            "transaction {transaction_id} snapshot {} must be a regular file",
+            path.display()
+        )),
+        Ok(_) if !expected => Err(eyre!(
+            "transaction {transaction_id} has an unexpected snapshot {}",
+            path.display()
+        )),
+        Ok(_) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound && expected => Err(eyre!(
+            "transaction {transaction_id} is missing snapshot {}",
+            path.display()
+        )),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err).wrap_err_with(|| format!("failed to inspect {}", path.display())),
+    }
+}
+
+fn validate_snapshot_label(label: &str) -> Result<()> {
+    let path = Path::new(label);
+    if label.is_empty()
+        || path.is_absolute()
+        || path
+            .components()
+            .any(|component| !matches!(component, Component::Normal(_)))
+        || path_label(path) != label
+        || is_excluded_relative(path)
+    {
+        return Err(eyre!("invalid transaction snapshot path {label:?}"));
+    }
+    Ok(())
+}
+
+fn validate_transaction_id(id: &str) -> Result<()> {
+    if !id.starts_with("tx-")
+        || id.len() <= 3
+        || !id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+    {
+        return Err(eyre!("invalid transaction id {id:?}"));
+    }
+    Ok(())
+}
+
+fn validate_optional_git_oid(value: Option<&str>, field: &str) -> Result<()> {
+    if let Some(value) = value
+        && (!matches!(value.len(), 40 | 64) || !value.bytes().all(|byte| byte.is_ascii_hexdigit()))
+    {
+        return Err(eyre!(
+            "transaction journal field {field} is not a full Git object id"
+        ));
+    }
+    Ok(())
+}
+
+fn clear_stale_active_lock(workspace: &Workspace, expected_owner: Option<&str>) -> Result<bool> {
+    let path = workspace.tx_dir().join(ACTIVE_LOCK_FILE);
+    let raw = match read_regular_lock(&path, "transaction")? {
+        Some(raw) => raw,
+        None => return Ok(false),
+    };
+    let actual = raw.trim();
+    if let Some(expected) = expected_owner
+        && actual != expected.trim()
+    {
+        return Err(eyre!(
+            "active lock owner at {} does not match transaction journal; refusing recovery",
+            path.display()
+        ));
+    }
+    clear_proven_stale_lock_with_owner(&path, actual, "transaction")?;
+    Ok(true)
+}
+
+fn clear_proven_stale_lock(path: &Path, label: &str) -> Result<()> {
+    let raw = read_regular_lock(path, label)?
+        .ok_or_else(|| eyre!("{label} lock {} disappeared", path.display()))?;
+    clear_proven_stale_lock_with_owner(path, raw.trim(), label)
+}
+
+fn read_regular_lock(path: &Path, label: &str) -> Result<Option<String>> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_file() => {
+            return Err(eyre!(
+                "{label} lock {} must be a regular file",
+                path.display()
+            ));
+        }
+        Ok(_) => {}
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => {
+            return Err(err).wrap_err_with(|| format!("failed to inspect {}", path.display()));
+        }
+    }
+    fs::read_to_string(path)
+        .map(Some)
+        .wrap_err_with(|| format!("failed to read {label} lock {}", path.display()))
+}
+
+fn clear_proven_stale_lock_with_owner(path: &Path, actual: &str, label: &str) -> Result<()> {
+    let owner = LockOwner::parse(actual)
+        .wrap_err_with(|| format!("cannot prove that {label} lock {} is stale", path.display()))?;
+    match owner.activity() {
+        LockOwnerActivity::Active => {
+            return Err(eyre!(
+                "{label} process {} is still active; refusing recovery",
+                owner.pid
+            ));
+        }
+        LockOwnerActivity::Unknown => {
+            return Err(eyre!(
+                "cannot prove that {label} process {} is stale on this platform; refusing recovery",
+                owner.pid
+            ));
+        }
+        LockOwnerActivity::Stale => {}
+    }
+    remove_owned_lock(path, actual, &format!("stale {label}"))
+}
+
+fn remove_owned_lock(path: &Path, owner: &str, label: &str) -> Result<()> {
+    match read_regular_lock(path, label)? {
+        Some(actual) if actual.trim() == owner.trim() => {
+            fs::remove_file(path)
+                .wrap_err_with(|| format!("failed to release {label} lock {}", path.display()))?;
+            if let Some(parent) = path.parent() {
+                sync_directory(parent)?;
+            }
+            Ok(())
+        }
+        Some(_) => Err(eyre!(
+            "{label} lock ownership changed at {}; refusing to remove another process's lock",
+            path.display()
+        )),
+        None => Ok(()),
+    }
+}
+
+fn is_exact_transaction_commit(
+    root: &Path,
+    journal: &TransactionJournal,
+    commit_id: &str,
+) -> Result<bool> {
+    validate_optional_git_oid(Some(commit_id), "recovery commit")?;
+    let Some(expected_tree) = journal.expected_tree.as_deref() else {
+        return Ok(false);
+    };
+    let actual_tree = git_stdout(root, &["rev-parse", &format!("{commit_id}^{{tree}}")])?;
+    if actual_tree.trim() != expected_tree {
+        return Ok(false);
+    }
+    let message = git_stdout(root, &["show", "-s", "--format=%B", commit_id])?;
+    let expected_trailer = format!("{TRANSACTION_TRAILER}: {}", journal.transaction_id);
+    if !message.lines().any(|line| line.trim() == expected_trailer) {
+        return Ok(false);
+    }
+    let parents = git_stdout(root, &["rev-list", "--parents", "-n", "1", commit_id])?;
+    let fields = parents.split_whitespace().collect::<Vec<_>>();
+    if fields.first().copied() != Some(commit_id) {
+        return Ok(false);
+    }
+    Ok(match journal.head_before.as_deref() {
+        Some(parent) => fields.len() == 2 && fields[1] == parent,
+        None => fields.len() == 1,
+    })
+}
+
+fn restore_head_from_journal(root: &Path, journal: &TransactionJournal) -> Result<()> {
+    if let Some(head) = journal.head_before.as_deref() {
+        git_checked(
+            root,
+            &["reset", "--mixed", head],
+            "git reset transaction commit",
+        )
+    } else {
+        let reference = journal
+            .symbolic_head_before
+            .as_deref()
+            .ok_or_else(|| eyre!("cannot restore unborn Git HEAD without a symbolic branch"))?;
+        git_checked(
+            root,
+            &["update-ref", "-d", reference],
+            "git delete transaction commit",
+        )?;
+        git_checked(root, &["read-tree", "--empty"], "git restore unborn index")
+    }
+}
+
+fn restore_index_from_journal(
+    workspace: &Workspace,
+    tx_dir: &Path,
+    had_snapshot: bool,
+) -> Result<()> {
+    let index_path = workspace.index_path();
+    remove_path_if_exists(&index_path)?;
+    if had_snapshot {
+        let snapshot = tx_dir.join("index.sqlite.snapshot");
+        if let Some(parent) = index_path.parent() {
+            fs::create_dir_all(parent)
+                .wrap_err_with(|| format!("failed to create {}", parent.display()))?;
+        }
+        copy_regular_file_synced(&snapshot, &index_path)?;
+    }
+    Ok(())
+}
+
+fn restore_staging_from_journal(root: &Path, tx_dir: &Path, had_snapshot: bool) -> Result<()> {
+    if !had_snapshot {
+        return Ok(());
+    }
+    let snapshot = tx_dir.join("staged.patch");
+    let snapshot = snapshot
+        .to_str()
+        .ok_or_else(|| eyre!("staging snapshot path is not valid UTF-8"))?;
+    git_checked(
+        root,
+        &["apply", "--cached", "--whitespace=nowarn", snapshot],
+        "git apply staged snapshot",
+    )
+}
+
+fn rebuild_index_for_recovery(workspace: &Workspace) -> Result<()> {
+    let temp_path = index::temp_index_path(workspace, "recover");
+    let result = (|| {
+        let report = index::rebuild_to_path(workspace, &temp_path)?;
+        if report.diagnostics > 0 {
+            let details = index::diagnostic_messages(&temp_path)?.join("\n");
+            return Err(eyre!(
+                "recovery reindex produced {} diagnostics:\n{}",
+                report.diagnostics,
+                details
+            ));
+        }
+        fs::rename(&temp_path, workspace.index_path()).wrap_err_with(|| {
+            format!(
+                "failed to replace {} with recovery index {}",
+                workspace.index_path().display(),
+                temp_path.display()
+            )
+        })?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temp_path);
+    }
+    result
+}
+
+fn remove_transaction_dir(workspace: &Workspace, tx_dir: &Path) -> Result<()> {
+    if tx_dir.parent() != Some(workspace.tx_dir().as_path()) {
+        return Err(eyre!(
+            "refusing to clean transaction outside {}",
+            workspace.tx_dir().display()
+        ));
+    }
+    workspace::ensure_regular_directory(&workspace.cache_dir(), "cache")?;
+    let transaction_id = tx_dir
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| eyre!("transaction directory name must be valid UTF-8"))?;
+    validate_transaction_id(transaction_id)?;
+    let cleanup = workspace
+        .cache_dir()
+        .join(format!(".tx-cleanup-{transaction_id}"));
+    match fs::symlink_metadata(&cleanup) {
+        Ok(_) => {
+            return Err(eyre!(
+                "transaction cleanup target already exists at {}",
+                cleanup.display()
+            ));
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(err).wrap_err_with(|| format!("failed to inspect {}", cleanup.display()));
+        }
+    }
+    fs::rename(tx_dir, &cleanup).wrap_err_with(|| {
+        format!(
+            "failed to move completed transaction {} to cleanup",
+            tx_dir.display()
+        )
+    })?;
+    sync_directory(&workspace.tx_dir())?;
+    sync_directory(&workspace.cache_dir())?;
+    fs::remove_dir_all(&cleanup)
+        .wrap_err_with(|| format!("failed to remove transaction cleanup {}", cleanup.display()))?;
+    sync_directory(&workspace.cache_dir())?;
+    Ok(())
 }
 
 pub fn ensure_gitignore(workspace: &Workspace) -> Result<bool> {
@@ -377,6 +1087,153 @@ pub struct GitInfo {
     pub origin_url: String,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct LockOwner {
+    pid: u32,
+    process_start: Option<String>,
+    nonce: String,
+}
+
+impl LockOwner {
+    fn current() -> Self {
+        let pid = std::process::id();
+        Self {
+            pid,
+            process_start: process_start_marker(pid),
+            nonce: tx_id(),
+        }
+    }
+
+    fn render(&self) -> String {
+        format!(
+            "lock-v1:{}:{}:{}",
+            self.pid,
+            self.process_start.as_deref().unwrap_or("unknown"),
+            self.nonce
+        )
+    }
+
+    fn parse(raw: &str) -> Result<Self> {
+        let parts = raw.trim().splitn(4, ':').collect::<Vec<_>>();
+        if parts.len() != 4 || parts[0] != "lock-v1" {
+            return Err(eyre!("transaction lock owner has an unsupported format"));
+        }
+        let pid = parts[1]
+            .parse::<u32>()
+            .map_err(|_| eyre!("transaction lock owner has an invalid process id"))?;
+        let process_start = match parts[2] {
+            "unknown" => None,
+            value if !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit()) => {
+                Some(value.to_string())
+            }
+            _ => return Err(eyre!("transaction lock owner has an invalid start marker")),
+        };
+        if parts[3].is_empty()
+            || !parts[3]
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+        {
+            return Err(eyre!("transaction lock owner has an invalid nonce"));
+        }
+        Ok(Self {
+            pid,
+            process_start,
+            nonce: parts[3].to_string(),
+        })
+    }
+
+    fn activity(&self) -> LockOwnerActivity {
+        let Some(expected_start) = self.process_start.as_deref() else {
+            return LockOwnerActivity::Unknown;
+        };
+        match process_start_marker(self.pid) {
+            Some(actual_start) if actual_start == expected_start => LockOwnerActivity::Active,
+            Some(_) | None if !process_exists(self.pid) => LockOwnerActivity::Stale,
+            Some(_) => LockOwnerActivity::Stale,
+            None => LockOwnerActivity::Unknown,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum LockOwnerActivity {
+    Active,
+    Stale,
+    Unknown,
+}
+
+#[derive(Debug)]
+struct RecoveryLock {
+    path: PathBuf,
+    owner: String,
+    released: bool,
+}
+
+impl RecoveryLock {
+    fn acquire(workspace: &Workspace) -> Result<Self> {
+        ensure_transaction_root(workspace)?;
+        let path = workspace.tx_dir().join(RECOVERY_LOCK_FILE);
+        let owner = LockOwner::current().render();
+        let open = || {
+            fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .open(&path)
+        };
+        let mut file = match open() {
+            Ok(file) => file,
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+                clear_proven_stale_lock(&path, "transaction recovery")?;
+                open().map_err(|retry_err| {
+                    if retry_err.kind() == io::ErrorKind::AlreadyExists {
+                        eyre!("another transaction recovery acquired {}", path.display())
+                    } else {
+                        eyre!(
+                            "failed to acquire recovery lock {}: {retry_err}",
+                            path.display()
+                        )
+                    }
+                })?
+            }
+            Err(err) => {
+                return Err(eyre!(
+                    "failed to acquire recovery lock {}: {err}",
+                    path.display()
+                ));
+            }
+        };
+        let mut lock = Self {
+            path,
+            owner,
+            released: false,
+        };
+        if let Err(err) = writeln!(file, "{}", lock.owner).and_then(|_| file.sync_all()) {
+            let _ = lock.release();
+            return Err(err).wrap_err("failed to persist recovery lock ownership");
+        }
+        if let Err(err) = sync_directory(&workspace.tx_dir()) {
+            let _ = lock.release();
+            return Err(err);
+        }
+        Ok(lock)
+    }
+
+    fn release(&mut self) -> Result<()> {
+        if self.released {
+            return Ok(());
+        }
+        remove_owned_lock(&self.path, &self.owner, "recovery")?;
+        self.released = true;
+        Ok(())
+    }
+}
+
+impl Drop for RecoveryLock {
+    fn drop(&mut self) {
+        let _ = self.release();
+    }
+}
+
 #[derive(Debug)]
 struct TransactionLock {
     path: PathBuf,
@@ -387,8 +1244,15 @@ struct TransactionLock {
 impl TransactionLock {
     fn acquire(workspace: &Workspace) -> Result<Self> {
         ensure_transaction_root(workspace)?;
-        let path = workspace.tx_dir().join("active.lock");
-        let owner = tx_id();
+        let recovery_path = workspace.tx_dir().join(RECOVERY_LOCK_FILE);
+        if recovery_path.exists() {
+            return Err(eyre!(
+                "transaction recovery is active or stale at {}; run `rem recover`",
+                recovery_path.display()
+            ));
+        }
+        let path = workspace.tx_dir().join(ACTIVE_LOCK_FILE);
+        let owner = LockOwner::current().render();
         let mut file = match fs::OpenOptions::new()
             .create_new(true)
             .write(true)
@@ -397,7 +1261,7 @@ impl TransactionLock {
             Ok(file) => file,
             Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
                 return Err(eyre!(
-                    "another rem transaction is active or a stale lock remains at {}; run `rem doctor` and remove the lock only after confirming no rem process is running",
+                    "another rem transaction is active or a stale lock remains at {}; run `rem recover`",
                     path.display()
                 ));
             }
@@ -417,6 +1281,14 @@ impl TransactionLock {
             let _ = lock.release();
             return Err(err).wrap_err("failed to persist transaction lock ownership");
         }
+        sync_directory(&workspace.tx_dir())?;
+        if recovery_path.exists() {
+            let _ = lock.release();
+            return Err(eyre!(
+                "transaction recovery started while acquiring {}; retry after recovery finishes",
+                lock.path.display()
+            ));
+        }
         Ok(lock)
     }
 
@@ -424,25 +1296,7 @@ impl TransactionLock {
         if self.released {
             return Ok(());
         }
-        match fs::read_to_string(&self.path) {
-            Ok(owner) if owner.trim() == self.owner => {
-                fs::remove_file(&self.path).wrap_err_with(|| {
-                    format!("failed to release transaction lock {}", self.path.display())
-                })?;
-            }
-            Ok(_) => {
-                return Err(eyre!(
-                    "transaction lock ownership changed at {}; refusing to remove another process's lock",
-                    self.path.display()
-                ));
-            }
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-            Err(err) => {
-                return Err(err).wrap_err_with(|| {
-                    format!("failed to inspect transaction lock {}", self.path.display())
-                });
-            }
-        }
+        remove_owned_lock(&self.path, &self.owner, "transaction")?;
         self.released = true;
         Ok(())
     }
@@ -456,6 +1310,7 @@ impl Drop for TransactionLock {
 
 #[derive(Debug)]
 struct Transaction {
+    id: String,
     lock: TransactionLock,
     workspace: Workspace,
     tx_dir: PathBuf,
@@ -467,6 +1322,7 @@ struct Transaction {
     head_before: Option<String>,
     symbolic_head_before: Option<String>,
     commit_created: bool,
+    journal: TransactionJournal,
     finished: bool,
 }
 
@@ -480,19 +1336,60 @@ impl Transaction {
         let external = git_status(workspace.root())?;
         resolve_external_changes(workspace.root(), &external, options)?;
 
-        let tx_id = tx_id();
-        let tx_dir = workspace.tx_dir().join(&tx_id);
+        let id = tx_id();
+        let tx_dir = workspace.tx_dir().join(&id);
         let snapshot_dir = tx_dir.join("snapshot");
-        fs::create_dir_all(&snapshot_dir)
-            .wrap_err_with(|| format!("failed to create {}", snapshot_dir.display()))?;
+        let setup = (|| {
+            fs::create_dir_all(&snapshot_dir)
+                .wrap_err_with(|| format!("failed to create {}", snapshot_dir.display()))?;
+            sync_directory(&workspace.tx_dir())?;
 
-        let snapshot_files = snapshot_vault(workspace.root(), &snapshot_dir)?;
-        let index_snapshot = snapshot_index(workspace, &tx_dir)?;
-        let staging_snapshot = snapshot_staging(workspace.root(), &tx_dir)?;
-        let head_before = current_head(workspace.root())?;
-        let symbolic_head_before = symbolic_head(workspace.root())?;
+            let snapshot_files = snapshot_vault(workspace.root(), &snapshot_dir)?;
+            let index_snapshot = snapshot_index(workspace, &tx_dir)?;
+            let staging_snapshot = snapshot_staging(workspace.root(), &tx_dir)?;
+            let head_before = current_head(workspace.root())?;
+            let symbolic_head_before = symbolic_head(workspace.root())?;
+
+            let journal = TransactionJournal {
+                version: JOURNAL_VERSION,
+                transaction_id: id.clone(),
+                phase: TransactionPhase::Prepared,
+                head_before: head_before.clone(),
+                symbolic_head_before: symbolic_head_before.clone(),
+                snapshot_files: snapshot_files.iter().cloned().collect(),
+                index_snapshot: index_snapshot.is_some(),
+                staging_snapshot: staging_snapshot.is_some(),
+                lock_owner: lock.owner.clone(),
+                expected_tree: None,
+                commit_id: None,
+            };
+            persist_journal(&tx_dir, &journal)?;
+            Ok::<_, color_eyre::Report>((
+                snapshot_files,
+                index_snapshot,
+                staging_snapshot,
+                head_before,
+                symbolic_head_before,
+                journal,
+            ))
+        })();
+        let (
+            snapshot_files,
+            index_snapshot,
+            staging_snapshot,
+            head_before,
+            symbolic_head_before,
+            journal,
+        ) = match setup {
+            Ok(setup) => setup,
+            Err(err) => {
+                let _ = fs::remove_dir_all(&tx_dir);
+                return Err(err);
+            }
+        };
 
         Ok(Self {
+            id,
             lock,
             workspace: workspace.clone(),
             tx_dir,
@@ -504,8 +1401,15 @@ impl Transaction {
             head_before,
             symbolic_head_before,
             commit_created: false,
+            journal,
             finished: false,
         })
+    }
+
+    fn set_phase(&mut self, phase: TransactionPhase, commit_id: Option<String>) -> Result<()> {
+        self.journal.phase = phase;
+        self.journal.commit_id = commit_id;
+        persist_journal(&self.tx_dir, &self.journal)
     }
 
     fn reindex_strict(&mut self) -> Result<index::RebuildReport> {
@@ -535,6 +1439,8 @@ impl Transaction {
             )
         })?;
         self.temp_index = None;
+        self.set_phase(TransactionPhase::Indexed, None)?;
+        crash_at_failpoint("after-index");
         Ok(index::RebuildReport {
             index_path: self.workspace.index_path().display().to_string(),
             ..report
@@ -544,6 +1450,7 @@ impl Transaction {
     fn git_commit(&mut self, message: &str, indexed: usize) -> Result<TransactionOutcome> {
         let status = git_status(self.workspace.root())?;
         if status.is_empty() {
+            self.set_phase(TransactionPhase::Committed, None)?;
             return Ok(TransactionOutcome {
                 commit_id: None,
                 changed_paths: Vec::new(),
@@ -560,6 +1467,7 @@ impl Transaction {
 
         let changed_paths = staged_paths(self.workspace.root())?;
         if changed_paths.is_empty() {
+            self.set_phase(TransactionPhase::Committed, None)?;
             return Ok(TransactionOutcome {
                 commit_id: None,
                 changed_paths,
@@ -567,6 +1475,14 @@ impl Transaction {
             });
         }
 
+        let expected_tree = git_stdout(self.workspace.root(), &["write-tree"])?
+            .trim()
+            .to_string();
+        validate_optional_git_oid(Some(&expected_tree), "expected_tree")?;
+        self.journal.expected_tree = Some(expected_tree);
+        persist_journal(&self.tx_dir, &self.journal)?;
+
+        let trailer = format!("{TRANSACTION_TRAILER}: {}", self.id);
         let output = git_output(
             self.workspace.root(),
             &[
@@ -577,12 +1493,26 @@ impl Transaction {
                 "commit",
                 "-m",
                 message,
+                "-m",
+                &trailer,
             ],
         )?;
         let head_after = current_head(self.workspace.root())?;
         self.commit_created = head_after != self.head_before;
         if !output.status.success() {
             return Err(git_error("git commit", &output));
+        }
+        let full_commit_id = head_after.clone().ok_or_else(|| {
+            eyre!(
+                "Git commit succeeded but HEAD could not be resolved for transaction {}",
+                self.id
+            )
+        })?;
+        if !is_exact_transaction_commit(self.workspace.root(), &self.journal, &full_commit_id)? {
+            return Err(eyre!(
+                "Git hooks changed the commit or commit topology for transaction {}; transaction will roll back",
+                self.id
+            ));
         }
 
         let remaining = git_status(self.workspace.root())?;
@@ -600,6 +1530,8 @@ impl Transaction {
         let commit_id = git_stdout(self.workspace.root(), &["rev-parse", "--short", "HEAD"])?
             .trim()
             .to_string();
+        self.set_phase(TransactionPhase::Committed, Some(full_commit_id))?;
+        crash_at_failpoint("after-commit");
 
         Ok(TransactionOutcome {
             commit_id: Some(commit_id),
@@ -719,8 +1651,7 @@ impl Transaction {
             return Ok(());
         }
         if self.tx_dir.exists() {
-            fs::remove_dir_all(&self.tx_dir)
-                .wrap_err_with(|| format!("failed to remove {}", self.tx_dir.display()))?;
+            remove_transaction_dir(&self.workspace, &self.tx_dir)?;
         }
         self.lock.release()?;
         self.finished = true;
@@ -986,8 +1917,11 @@ fn copy_snapshot_entry(source: &Path, target: &Path) -> Result<()> {
         let link_target = fs::read_link(source)
             .wrap_err_with(|| format!("failed to read symlink {}", source.display()))?;
         create_symlink(source, &link_target, target)?;
+        if let Some(parent) = target.parent() {
+            sync_directory(parent)?;
+        }
     } else {
-        fs::copy(source, target).wrap_err_with(|| {
+        copy_regular_file_synced(source, target).wrap_err_with(|| {
             format!(
                 "failed to copy snapshot entry {} to {}",
                 source.display(),
@@ -1002,18 +1936,21 @@ fn restore_snapshot_entry(source: &Path, target: &Path) -> Result<()> {
     let source_metadata = fs::symlink_metadata(source)
         .wrap_err_with(|| format!("failed to inspect snapshot {}", source.display()))?;
     let source_is_symlink = source_metadata.file_type().is_symlink();
-    if source_is_symlink || path_is_symlink(target)? {
+    let target_metadata = match fs::symlink_metadata(target) {
+        Ok(metadata) => Some(metadata),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => None,
+        Err(err) => {
+            return Err(err).wrap_err_with(|| format!("failed to inspect {}", target.display()));
+        }
+    };
+    if source_is_symlink
+        || target_metadata
+            .as_ref()
+            .is_some_and(|metadata| metadata.file_type().is_symlink() || !metadata.is_file())
+    {
         remove_path_if_exists(target)?;
     }
     copy_snapshot_entry(source, target)
-}
-
-fn path_is_symlink(path: &Path) -> Result<bool> {
-    match fs::symlink_metadata(path) {
-        Ok(metadata) => Ok(metadata.file_type().is_symlink()),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
-        Err(err) => Err(err).wrap_err_with(|| format!("failed to inspect {}", path.display())),
-    }
 }
 
 #[cfg(unix)]
@@ -1071,6 +2008,7 @@ fn snapshot_vault(root: &Path, snapshot_dir: &Path) -> Result<BTreeSet<String>> 
         copy_snapshot_entry(&file, &target)?;
         files.insert(label);
     }
+    sync_directory(snapshot_dir)?;
     Ok(files)
 }
 
@@ -1081,7 +2019,7 @@ fn snapshot_index(workspace: &Workspace, tx_dir: &Path) -> Result<Option<PathBuf
     }
 
     let target = tx_dir.join("index.sqlite.snapshot");
-    fs::copy(&index_path, &target).wrap_err_with(|| {
+    copy_regular_file_synced(&index_path, &target).wrap_err_with(|| {
         format!(
             "failed to snapshot {} to {}",
             index_path.display(),
@@ -1101,8 +2039,15 @@ fn snapshot_staging(root: &Path, tx_dir: &Path) -> Result<Option<PathBuf>> {
     }
 
     let target = tx_dir.join("staged.patch");
-    fs::write(&target, output.stdout)
+    let mut file = fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(&target)
+        .wrap_err_with(|| format!("failed to create {}", target.display()))?;
+    file.write_all(&output.stdout)
+        .and_then(|_| file.sync_all())
         .wrap_err_with(|| format!("failed to write {}", target.display()))?;
+    sync_directory(tx_dir)?;
     Ok(Some(target))
 }
 
@@ -1213,7 +2158,7 @@ fn fail_if_pending_transaction_journals(workspace: &Workspace) -> Result<()> {
         .collect::<Vec<_>>()
         .join(", ");
     Err(eyre!(
-        "transaction recovery pending in {}; inspect or remove stale journals before committing",
+        "transaction recovery pending in {}; run `rem recover` before committing",
         paths
     ))
 }
@@ -1229,9 +2174,13 @@ fn pending_transaction_journals(workspace: &Workspace) -> Result<Vec<PathBuf>> {
         fs::read_dir(&tx_dir).wrap_err_with(|| format!("failed to read {}", tx_dir.display()))?
     {
         let path = entry?.path();
-        if path.is_dir() {
-            pending.push(path);
+        if path
+            .file_name()
+            .is_some_and(|name| name == ACTIVE_LOCK_FILE || name == RECOVERY_LOCK_FILE)
+        {
+            continue;
         }
+        pending.push(path);
     }
     pending.sort();
     Ok(pending)
@@ -1389,6 +2338,124 @@ fn git_error(label: &str, output: &Output) -> color_eyre::Report {
     }
 }
 
+fn atomic_write_synced(path: &Path, contents: &[u8]) -> Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_file() => {
+            return Err(eyre!(
+                "refusing to replace non-regular transaction journal {}",
+                path.display()
+            ));
+        }
+        Ok(_) => {}
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(err).wrap_err_with(|| format!("failed to inspect {}", path.display()));
+        }
+    }
+    let parent = path
+        .parent()
+        .ok_or_else(|| eyre!("transaction journal path has no parent"))?;
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| eyre!("transaction journal filename must be valid UTF-8"))?;
+    let temp = parent.join(format!(".{file_name}.{}.tmp", tx_id()));
+    let result = (|| {
+        let mut file = fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&temp)
+            .wrap_err_with(|| format!("failed to create {}", temp.display()))?;
+        file.write_all(contents)
+            .and_then(|_| file.sync_all())
+            .wrap_err_with(|| format!("failed to write {}", temp.display()))?;
+        fs::rename(&temp, path).wrap_err_with(|| {
+            format!(
+                "failed to atomically replace {} with {}",
+                path.display(),
+                temp.display()
+            )
+        })?;
+        sync_directory(parent)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temp);
+    }
+    result
+}
+
+fn copy_regular_file_synced(source: &Path, target: &Path) -> Result<()> {
+    let metadata = fs::symlink_metadata(source)
+        .wrap_err_with(|| format!("failed to inspect {}", source.display()))?;
+    if metadata.file_type().is_symlink() || !metadata.is_file() {
+        return Err(eyre!(
+            "snapshot source {} must be a regular file",
+            source.display()
+        ));
+    }
+    fs::copy(source, target).wrap_err_with(|| {
+        format!(
+            "failed to copy {} to {}",
+            source.display(),
+            target.display()
+        )
+    })?;
+    fs::OpenOptions::new()
+        .read(true)
+        .open(target)
+        .and_then(|file| file.sync_all())
+        .wrap_err_with(|| format!("failed to sync {}", target.display()))?;
+    if let Some(parent) = target.parent() {
+        sync_directory(parent)?;
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn sync_directory(path: &Path) -> Result<()> {
+    fs::File::open(path)
+        .and_then(|directory| directory.sync_all())
+        .wrap_err_with(|| format!("failed to sync directory {}", path.display()))
+}
+
+#[cfg(not(unix))]
+fn sync_directory(_path: &Path) -> Result<()> {
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn process_start_marker(pid: u32) -> Option<String> {
+    let raw = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let (_, fields) = raw.rsplit_once(')')?;
+    fields
+        .split_whitespace()
+        .nth(19)
+        .filter(|value| !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit()))
+        .map(str::to_string)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn process_start_marker(_pid: u32) -> Option<String> {
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn process_exists(pid: u32) -> bool {
+    Path::new(&format!("/proc/{pid}")).exists()
+}
+
+#[cfg(not(target_os = "linux"))]
+fn process_exists(_pid: u32) -> bool {
+    true
+}
+
+pub(crate) fn crash_at_failpoint(_name: &str) {
+    #[cfg(debug_assertions)]
+    if std::env::var("REM_TEST_TRANSACTION_FAILPOINT").as_deref() == Ok(_name) {
+        std::process::exit(86);
+    }
+}
+
 fn tx_id() -> String {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1400,6 +2467,74 @@ fn tx_id() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::{ProfileConfig, StorageMode};
+
+    struct TestRepository {
+        root: PathBuf,
+        workspace: Workspace,
+    }
+
+    impl TestRepository {
+        fn new(label: &str) -> Self {
+            let root = std::env::temp_dir().join(format!("rem-{label}-{}", tx_id()));
+            fs::create_dir_all(&root).unwrap();
+            git_test_ok(&root, &["init", "-q"]);
+            git_test_ok(
+                &root,
+                &[
+                    "remote",
+                    "add",
+                    "origin",
+                    "https://github.com/example/rem-test.git",
+                ],
+            );
+            let workspace = Workspace::new(&ProfileConfig {
+                name: "test".to_string(),
+                root: root.clone(),
+                storage: StorageMode::Local,
+            });
+            workspace.ensure_layout().unwrap();
+            ensure_gitignore(&workspace).unwrap();
+            fs::write(root.join("baseline.md"), "baseline\n").unwrap();
+            git_test_ok(&root, &["add", "--all"]);
+            git_test_ok(
+                &root,
+                &[
+                    "-c",
+                    "user.name=rem-test",
+                    "-c",
+                    "user.email=rem-test@example.invalid",
+                    "commit",
+                    "-q",
+                    "-m",
+                    "baseline",
+                ],
+            );
+            Self { root, workspace }
+        }
+    }
+
+    impl Drop for TestRepository {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.root);
+        }
+    }
+
+    fn git_test_ok(root: &Path, args: &[&str]) {
+        let output = Command::new("git")
+            .arg("-C")
+            .arg(root)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "git {} failed: {}{}",
+            args.join(" "),
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
 
     #[test]
     fn validates_github_and_gitlab_remotes() {
@@ -1493,6 +2628,171 @@ mod tests {
             }
             .kind(),
             GitStatusKind::Unmerged
+        );
+    }
+
+    #[test]
+    fn journal_round_trip_is_versioned_and_strict() {
+        let owner = LockOwner::current().render();
+        let journal = TransactionJournal {
+            version: JOURNAL_VERSION,
+            transaction_id: "tx-123-456".to_string(),
+            phase: TransactionPhase::Mutated,
+            head_before: Some("a".repeat(40)),
+            symbolic_head_before: Some("refs/heads/main".to_string()),
+            snapshot_files: vec!["baseline.md".to_string()],
+            index_snapshot: true,
+            staging_snapshot: false,
+            lock_owner: owner,
+            expected_tree: None,
+            commit_id: None,
+        };
+        let raw = toml::to_string_pretty(&journal).unwrap();
+        assert_eq!(toml::from_str::<TransactionJournal>(&raw).unwrap(), journal);
+        assert!(toml::from_str::<TransactionJournal>(&format!("{raw}\nunknown = true\n")).is_err());
+    }
+
+    #[test]
+    fn lock_owner_round_trip_binds_pid_and_process_start() {
+        let owner = LockOwner::current();
+        let parsed = LockOwner::parse(&owner.render()).unwrap();
+        assert_eq!(parsed, owner);
+        #[cfg(target_os = "linux")]
+        assert_eq!(parsed.activity(), LockOwnerActivity::Active);
+        assert!(LockOwner::parse("legacy-owner").is_err());
+    }
+
+    #[test]
+    fn recovery_rolls_back_a_mutated_uncommitted_journal() {
+        let repository = TestRepository::new("recover-rollback");
+        let head_before = current_head(&repository.root).unwrap();
+        let mut tx = Transaction::begin(&repository.workspace, TransactionOptions::default())
+            .expect("begin transaction");
+        let tx_dir = tx.tx_dir.clone();
+        let partial = repository.root.join("partial.md");
+        fs::write(&partial, "partial transaction\n").unwrap();
+        tx.set_phase(TransactionPhase::Mutated, None).unwrap();
+        let journal = load_journal(&tx_dir).unwrap();
+        assert_eq!(journal.phase, TransactionPhase::Mutated);
+        assert!(tx_dir.join(JOURNAL_FILE).is_file());
+
+        drop(tx);
+        assert!(
+            !repository
+                .workspace
+                .tx_dir()
+                .join(ACTIVE_LOCK_FILE)
+                .exists()
+        );
+        let outcome = recover(&repository.workspace).unwrap().unwrap();
+
+        assert_eq!(outcome.action, RecoveryAction::RolledBack);
+        assert_eq!(outcome.transaction_id, journal.transaction_id);
+        assert_eq!(outcome.commit_id, None);
+        assert_eq!(current_head(&repository.root).unwrap(), head_before);
+        assert!(!partial.exists());
+        assert!(!tx_dir.exists());
+        assert!(git_status(&repository.root).unwrap().is_empty());
+    }
+
+    #[test]
+    fn recovery_completes_only_the_exact_committed_transaction() {
+        let repository = TestRepository::new("recover-complete");
+        let mut tx = Transaction::begin(&repository.workspace, TransactionOptions::default())
+            .expect("begin transaction");
+        let tx_dir = tx.tx_dir.clone();
+        let committed = repository.root.join("committed.md");
+        fs::write(&committed, "committed transaction\n").unwrap();
+        tx.set_phase(TransactionPhase::Mutated, None).unwrap();
+        let report = tx.reindex_strict().unwrap();
+        let outcome = tx
+            .git_commit("test: recover committed transaction", report.indexed)
+            .unwrap();
+        let full_commit = tx.journal.commit_id.clone().unwrap();
+        assert!(outcome.commit_id.is_some());
+        assert_eq!(tx.journal.phase, TransactionPhase::Committed);
+
+        drop(tx);
+        let recovered = recover(&repository.workspace).unwrap().unwrap();
+
+        assert_eq!(recovered.action, RecoveryAction::Completed);
+        assert_eq!(recovered.commit_id, Some(full_commit.clone()));
+        assert_eq!(current_head(&repository.root).unwrap(), Some(full_commit));
+        assert!(committed.is_file());
+        assert!(repository.workspace.index_path().is_file());
+        assert!(!tx_dir.exists());
+        assert!(git_status(&repository.root).unwrap().is_empty());
+    }
+
+    #[test]
+    fn recovery_refuses_a_live_transaction_owner() {
+        let repository = TestRepository::new("recover-live-owner");
+        let mut tx = Transaction::begin(&repository.workspace, TransactionOptions::default())
+            .expect("begin transaction");
+        fs::write(repository.root.join("partial.md"), "partial\n").unwrap();
+        tx.set_phase(TransactionPhase::Mutated, None).unwrap();
+
+        let error = recover(&repository.workspace).unwrap_err();
+        assert!(error.to_string().contains("still active"));
+        assert!(tx.tx_dir.is_dir());
+        tx.rollback().unwrap();
+    }
+
+    #[test]
+    fn recovery_refuses_an_unrecognized_divergent_head() {
+        let repository = TestRepository::new("recover-diverged-head");
+        let mut tx = Transaction::begin(&repository.workspace, TransactionOptions::default())
+            .expect("begin transaction");
+        let tx_dir = tx.tx_dir.clone();
+        fs::write(repository.root.join("manual.md"), "manual commit\n").unwrap();
+        tx.set_phase(TransactionPhase::Mutated, None).unwrap();
+        drop(tx);
+
+        git_test_ok(&repository.root, &["add", "--all"]);
+        git_test_ok(
+            &repository.root,
+            &[
+                "-c",
+                "user.name=manual",
+                "-c",
+                "user.email=manual@example.invalid",
+                "commit",
+                "-q",
+                "-m",
+                "manual divergent commit",
+            ],
+        );
+        let divergent_head = current_head(&repository.root).unwrap();
+
+        let error = recover(&repository.workspace).unwrap_err();
+
+        assert!(error.to_string().contains("not the exact in-flight commit"));
+        assert_eq!(current_head(&repository.root).unwrap(), divergent_head);
+        assert!(tx_dir.is_dir());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn recovery_reclaims_a_proven_stale_recovery_lock() {
+        let repository = TestRepository::new("recover-stale-recovery-lock");
+        let stale = LockOwner {
+            pid: u32::MAX,
+            process_start: Some("1".to_string()),
+            nonce: "tx-stale".to_string(),
+        };
+        fs::write(
+            repository.workspace.tx_dir().join(RECOVERY_LOCK_FILE),
+            format!("{}\n", stale.render()),
+        )
+        .unwrap();
+
+        let outcome = recover(&repository.workspace).unwrap().unwrap();
+
+        assert_eq!(outcome.action, RecoveryAction::ClearedStaleLock);
+        assert!(
+            pending_transactions(&repository.workspace)
+                .unwrap()
+                .is_empty()
         );
     }
 }

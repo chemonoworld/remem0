@@ -4,7 +4,8 @@ use std::{
 };
 
 use clap::{
-    Args, Command as ClapCommand, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum,
+    ArgAction, Args, Command as ClapCommand, CommandFactory, FromArgMatches, Parser, Subcommand,
+    ValueEnum,
 };
 
 use crate::{
@@ -50,7 +51,9 @@ const COMMAND_CATEGORIES: &[CommandCategory] = &[
     },
     CommandCategory {
         heading: "Review & Maintenance",
-        commands: &["review", "conflict", "commit", "rebuild", "doctor"],
+        commands: &[
+            "review", "conflict", "commit", "recover", "rebuild", "doctor",
+        ],
     },
     CommandCategory {
         heading: "Help",
@@ -199,6 +202,8 @@ pub enum Command {
         #[command(subcommand)]
         command: ConflictCommand,
     },
+    #[command(about = "Recover or finish an interrupted rem transaction.")]
+    Recover,
     #[command(about = "Rebuild the vault-local SQLite search index.")]
     Rebuild,
     #[command(about = "Inspect configuration, vault, policy, and index state.")]
@@ -438,6 +443,13 @@ pub struct DeleteArgs {
     pub id: String,
     #[arg(long)]
     pub hard: bool,
+    #[arg(
+        long,
+        value_name = "EXACT_MEMORY_ID",
+        requires = "hard",
+        help = "Approve irreversible deletion of exactly this memory id."
+    )]
+    pub approve_hard_delete: Option<String>,
 }
 
 #[derive(Debug, Args)]
@@ -456,7 +468,7 @@ impl PromoteArgs {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, Args)]
+#[derive(Clone, Debug, Default, Args)]
 pub struct MutationArgs {
     #[arg(long, conflicts_with = "restore_external")]
     pub accept_external: bool,
@@ -464,6 +476,19 @@ pub struct MutationArgs {
     pub restore_external: bool,
     #[arg(long)]
     pub non_interactive: bool,
+    #[arg(
+        long,
+        value_name = "COMMAND:EXACT_MEMORY_ID",
+        help = "Approve direct mutation of exactly one critical-tagged memory."
+    )]
+    pub approve_critical: Option<String>,
+    #[arg(
+        long,
+        value_name = "COMMAND:EXACT_TARGET",
+        requires = "restore_external",
+        help = "Approve restore-external preprocessing for this exact command and target."
+    )]
+    pub approve_restore_external: Option<String>,
 }
 
 #[derive(Debug, Args)]
@@ -483,6 +508,19 @@ pub struct CommitArgs {
     pub dry_run: bool,
     #[arg(long)]
     pub non_interactive: bool,
+    #[arg(
+        long = "approve-critical",
+        value_name = "commit:EXACT_MEMORY_ID",
+        help = "Approve each externally changed critical memory by exact id."
+    )]
+    pub approve_critical: Vec<String>,
+    #[arg(
+        long,
+        value_name = "commit:EXACT_VAULT_ROOT",
+        requires = "restore_external",
+        help = "Approve restore-external preprocessing for this exact vault."
+    )]
+    pub approve_restore_external: Option<String>,
 }
 
 #[derive(Debug, Args)]
@@ -537,10 +575,83 @@ pub enum ConflictCommand {
     List(ConflictListArgs),
     #[command(about = "Show conflict evidence by id or unique prefix.")]
     Show(IdArgs),
-    #[command(about = "Accept the current conflict evidence as intentional.")]
+    #[command(about = "Prepare, review, and apply conflict batches.")]
+    Batch {
+        #[command(subcommand)]
+        command: ConflictBatchCommand,
+    },
+    #[command(about = "Show durable conflict decision history.")]
+    History(ConflictHistoryArgs),
+    #[command(about = "Interactively stage a keep-both decision in a one-item batch.")]
     Accept(ConflictAcceptArgs),
-    #[command(about = "Resolve a conflict atomically and commit the Markdown writeback.")]
+    #[command(about = "Interactively stage a selected resolution in a one-item batch.")]
     Resolve(ConflictResolveArgs),
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ConflictBatchCommand {
+    #[command(about = "Create a batch from the current open conflict queue.")]
+    Create(ConflictBatchCreateArgs),
+    #[command(about = "Import advisory recommendations for a conflict batch.")]
+    Recommend(ConflictBatchRecommendArgs),
+    #[command(about = "Interactively record a human decision for every batch item.")]
+    Review(ConflictBatchReviewArgs),
+    #[command(about = "Show conflict batch review status.")]
+    Status(ConflictBatchIdArgs),
+    #[command(about = "Validate a reviewed batch and print its approval digest.")]
+    Plan(ConflictBatchIdArgs),
+    #[command(about = "Apply a fully reviewed batch after exact digest approval.")]
+    Apply(ConflictBatchApplyArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct ConflictBatchCreateArgs {
+    #[arg(
+        long,
+        required = true,
+        help = "Include every currently open or reopened conflict."
+    )]
+    pub all_open: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct ConflictBatchRecommendArgs {
+    pub batch_id: String,
+    #[arg(long, value_name = "TOML")]
+    pub file: PathBuf,
+}
+
+#[derive(Debug, Args)]
+pub struct ConflictBatchReviewArgs {
+    pub batch_id: String,
+    #[arg(long, default_value = "human", value_name = "IDENTITY")]
+    pub reviewer: String,
+    #[arg(
+        long,
+        action = ArgAction::Append,
+        value_name = "CONFLICT_ID_OR_PREFIX",
+        help = "Interactively replace an existing human decision; repeat for multiple items."
+    )]
+    pub revisit: Vec<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct ConflictBatchIdArgs {
+    pub batch_id: String,
+}
+
+#[derive(Debug, Args)]
+pub struct ConflictBatchApplyArgs {
+    pub batch_id: String,
+    #[arg(long, value_name = "REVIEW_DIGEST")]
+    pub approve: String,
+    #[arg(long, default_value = "human", value_name = "IDENTITY")]
+    pub approver: String,
+}
+
+#[derive(Debug, Args)]
+pub struct ConflictHistoryArgs {
+    pub id: Option<String>,
 }
 
 #[derive(Debug, Args)]
@@ -697,6 +808,168 @@ mod tests {
         args.source_id = None;
         args.tags.push("durable".to_string());
         assert!(args.has_metadata_overrides());
+    }
+
+    #[test]
+    fn conflict_batch_cli_requires_explicit_snapshot_and_approval_inputs() {
+        assert!(
+            Cli::try_parse_from(["rem", "conflict", "batch", "create"]).is_err(),
+            "batch creation must require --all-open"
+        );
+        let created =
+            Cli::try_parse_from(["rem", "conflict", "batch", "create", "--all-open"]).unwrap();
+        assert!(matches!(
+            created.command,
+            Some(Command::Conflict {
+                command: ConflictCommand::Batch {
+                    command: ConflictBatchCommand::Create(ConflictBatchCreateArgs {
+                        all_open: true
+                    })
+                }
+            })
+        ));
+
+        assert!(
+            Cli::try_parse_from(["rem", "conflict", "batch", "apply", "batch-1"]).is_err(),
+            "batch application must require --approve"
+        );
+        let applied = Cli::try_parse_from([
+            "rem",
+            "conflict",
+            "batch",
+            "apply",
+            "batch-1",
+            "--approve",
+            "review-1234",
+        ])
+        .unwrap();
+        match applied.command {
+            Some(Command::Conflict {
+                command:
+                    ConflictCommand::Batch {
+                        command: ConflictBatchCommand::Apply(args),
+                    },
+            }) => {
+                assert_eq!(args.batch_id, "batch-1");
+                assert_eq!(args.approve, "review-1234");
+                assert_eq!(args.approver, "human");
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn conflict_batch_cli_keeps_recommendations_and_human_identity_separate() {
+        let recommended = Cli::try_parse_from([
+            "rem",
+            "conflict",
+            "batch",
+            "recommend",
+            "batch-1",
+            "--file",
+            "recommendations.toml",
+        ])
+        .unwrap();
+        match recommended.command {
+            Some(Command::Conflict {
+                command:
+                    ConflictCommand::Batch {
+                        command: ConflictBatchCommand::Recommend(args),
+                    },
+            }) => {
+                assert_eq!(args.batch_id, "batch-1");
+                assert_eq!(args.file, PathBuf::from("recommendations.toml"));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let reviewed = Cli::try_parse_from([
+            "rem",
+            "conflict",
+            "batch",
+            "review",
+            "batch-1",
+            "--reviewer",
+            "alice",
+        ])
+        .unwrap();
+        match reviewed.command {
+            Some(Command::Conflict {
+                command:
+                    ConflictCommand::Batch {
+                        command: ConflictBatchCommand::Review(args),
+                    },
+            }) => {
+                assert_eq!(args.batch_id, "batch-1");
+                assert_eq!(args.reviewer, "alice");
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let default_reviewer =
+            Cli::try_parse_from(["rem", "conflict", "batch", "review", "batch-2"]).unwrap();
+        match default_reviewer.command {
+            Some(Command::Conflict {
+                command:
+                    ConflictCommand::Batch {
+                        command: ConflictBatchCommand::Review(args),
+                    },
+            }) => assert_eq!(args.reviewer, "human"),
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        for command in ["status", "plan"] {
+            assert!(
+                Cli::try_parse_from(["rem", "conflict", "batch", command, "batch-1"]).is_ok(),
+                "batch {command} route must accept one batch id"
+            );
+        }
+
+        assert!(
+            Cli::try_parse_from([
+                "rem",
+                "conflict",
+                "batch",
+                "review",
+                "batch-1",
+                "--non-interactive",
+            ])
+            .is_err(),
+            "batch review must not expose MutationArgs"
+        );
+        assert!(
+            Cli::try_parse_from([
+                "rem",
+                "conflict",
+                "batch",
+                "apply",
+                "batch-1",
+                "--approve",
+                "review-1234",
+                "--restore-external",
+            ])
+            .is_err(),
+            "batch apply must not expose MutationArgs"
+        );
+    }
+
+    #[test]
+    fn conflict_history_accepts_an_optional_conflict_id() {
+        for (arguments, expected) in [
+            (vec!["rem", "conflict", "history"], None),
+            (
+                vec!["rem", "conflict", "history", "conflict-1"],
+                Some("conflict-1"),
+            ),
+        ] {
+            let parsed = Cli::try_parse_from(arguments).unwrap();
+            match parsed.command {
+                Some(Command::Conflict {
+                    command: ConflictCommand::History(args),
+                }) => assert_eq!(args.id.as_deref(), expected),
+                other => panic!("unexpected command: {other:?}"),
+            }
+        }
     }
 
     #[test]

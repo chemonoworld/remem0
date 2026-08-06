@@ -425,11 +425,14 @@ fn init_can_restore_preexisting_external_files() {
     project.init_git_vault();
     fs::write(project.vault.join("scratch.md"), "# Scratch\n").unwrap();
 
+    let restore_approval = format!("init:{}", project.vault.display());
     project.rem_ok(&[
         "init",
         "--root",
         path_str(&project.vault),
         "--restore-external",
+        "--approve-restore-external",
+        &restore_approval,
     ]);
 
     assert!(!project.vault.join("scratch.md").exists());
@@ -606,7 +609,7 @@ fn expected_user_errors_are_concise() {
 }
 
 #[test]
-fn malformed_memory_does_not_block_valid_memory_commands() {
+fn malformed_memory_keeps_valid_reads_but_strict_rebuild_fails() {
     let project = TempProject::new("malformed-memory");
     project.init_rem("local");
     let added = project.rem_ok(&["add", "--short", "# Healthy\nalpha survives bad neighbor"]);
@@ -626,13 +629,15 @@ fn malformed_memory_does_not_block_valid_memory_commands() {
     let grep = project.rem_ok(&["search", "--grep", "alpha"]);
     assert!(grep.contains(&id));
 
-    let rebuild = project.rem_ok(&["rebuild"]);
-    assert!(rebuild.contains("indexed=1"));
-    assert!(rebuild.contains("diagnostics=1"));
+    let rebuild = project.rem_err(&["rebuild"]);
+    assert!(rebuild.contains("reindex produced 1 diagnostics"));
+    assert!(rebuild.contains("failed to parse memory"));
+    let cached = project.rem_ok(&["search", "--bm25", "alpha"]);
+    assert!(cached.contains(&id));
 }
 
 #[test]
-fn duplicate_memory_ids_are_index_diagnostics_not_rebuild_failures() {
+fn duplicate_memory_ids_fail_strict_rebuild_without_replacing_index() {
     let project = TempProject::new("duplicate-ids");
     project.init_rem("local");
     let added = project.rem_ok(&["add", "--short", "# Duplicate\nsame id should diagnose"]);
@@ -643,9 +648,14 @@ fn duplicate_memory_ids_are_index_diagnostics_not_rebuild_failures() {
     )
     .unwrap();
 
-    let rebuild = project.rem_ok(&["rebuild"]);
-    assert!(rebuild.contains("indexed=1"));
-    assert!(rebuild.contains("diagnostics=1"));
+    let index_before = fs::read(project.vault.join(".rem/cache/index.sqlite")).unwrap();
+    let rebuild = project.rem_err(&["rebuild"]);
+    assert!(rebuild.contains("reindex produced 1 diagnostics"));
+    assert!(rebuild.contains("duplicate memory id"));
+    assert_eq!(
+        fs::read(project.vault.join(".rem/cache/index.sqlite")).unwrap(),
+        index_before
+    );
 
     let bm25 = project.rem_ok(&["search", "--bm25", "Duplicate"]);
     assert!(bm25.contains(&id));
@@ -954,8 +964,9 @@ fn every_search_mode_uses_the_canonical_duplicate_winner() {
         .unwrap()
         .replace("opalbadger", "zqxjvpkm");
     fs::write(&conflict_path, stale).unwrap();
-    let rebuilt = project.rem_ok(&["rebuild"]);
-    assert!(rebuilt.contains("diagnostics=1"));
+    let rebuilt = project.rem_err(&["rebuild"]);
+    assert!(rebuilt.contains("reindex produced 1 diagnostics"));
+    assert!(rebuilt.contains("duplicate memory id"));
 
     for (mode, expected_source) in [
         ("--grep", "grep"),
@@ -1102,7 +1113,7 @@ fn mutations_rebuild_index_cache_transactionally() {
     let id = added.split_whitespace().last().unwrap().to_string();
     assert!(project.vault.join(".rem/cache/index.sqlite").is_file());
 
-    project.rem_ok(&["delete", &id, "--hard"]);
+    project.rem_ok(&["delete", &id, "--hard", "--approve-hard-delete", &id]);
     assert!(project.vault.join(".rem/cache/index.sqlite").is_file());
 
     let bm25 = project.rem_ok(&["search", "--bm25", "needle-transactional-cache"]);
@@ -1212,7 +1223,7 @@ fn edit_supports_editor_commands_with_arguments() {
 }
 
 #[test]
-fn active_memory_wins_duplicate_id_conflict_with_archive() {
+fn active_memory_stays_searchable_when_archive_duplicate_blocks_rebuild() {
     let project = TempProject::new("active-archive-duplicate");
     project.init_rem("local");
     let added = project.rem_ok(&["add", "--short", "# Active Wins\nneedle-active-wins"]);
@@ -1224,9 +1235,9 @@ fn active_memory_wins_duplicate_id_conflict_with_archive() {
         .replace("status: active", "status: archived");
     fs::write(archive_path, archived).unwrap();
 
-    let rebuild = project.rem_ok(&["rebuild"]);
-    assert!(rebuild.contains("indexed=1"));
-    assert!(rebuild.contains("diagnostics=1"));
+    let rebuild = project.rem_err(&["rebuild"]);
+    assert!(rebuild.contains("reindex produced 1 diagnostics"));
+    assert!(rebuild.contains("duplicate memory id"));
 
     let bm25 = project.rem_ok(&["search", "--bm25", "needle-active-wins"]);
     assert!(bm25.contains(&id));
@@ -1251,9 +1262,9 @@ fn exact_id_show_prefers_canonical_file_over_sync_conflict_copy() {
     let shown = project.rem_ok(&["show", &id]);
     assert!(shown.contains("freshcanonicaltoken"));
 
-    let rebuild = project.rem_ok(&["rebuild"]);
-    assert!(rebuild.contains("indexed=1"));
-    assert!(rebuild.contains("diagnostics=1"));
+    let rebuild = project.rem_err(&["rebuild"]);
+    assert!(rebuild.contains("reindex produced 1 diagnostics"));
+    assert!(rebuild.contains("duplicate memory id"));
 
     let canonical = project.rem_ok(&["search", "--bm25", "freshcanonicaltoken"]);
     assert!(canonical.contains(&id));
@@ -1277,7 +1288,14 @@ fn rem_commit_accepts_or_restores_external_changes_non_interactive() {
 
     fs::write(project.vault.join("scratch.md"), "# Scratch\nremove me").unwrap();
     let head = project.head();
-    let output = project.rem_ok(&["commit", "--non-interactive", "--restore-external"]);
+    let restore_approval = format!("commit:{}", project.vault.display());
+    let output = project.rem_ok(&[
+        "commit",
+        "--non-interactive",
+        "--restore-external",
+        "--approve-restore-external",
+        &restore_approval,
+    ]);
     assert!(output.contains("nothing to commit"));
     assert_eq!(project.head(), head);
     assert!(!project.vault.join("scratch.md").exists());
@@ -1323,7 +1341,14 @@ fn restore_external_untracked_symlink_removes_link_not_target() {
     fs::write(target_dir.join("keep.txt"), "do not delete\n").unwrap();
     std::os::unix::fs::symlink(&target_dir, project.vault.join("linked-dir")).unwrap();
 
-    let output = project.rem_ok(&["commit", "--non-interactive", "--restore-external"]);
+    let restore_approval = format!("commit:{}", project.vault.display());
+    let output = project.rem_ok(&[
+        "commit",
+        "--non-interactive",
+        "--restore-external",
+        "--approve-restore-external",
+        &restore_approval,
+    ]);
 
     assert!(output.contains("nothing to commit"));
     assert!(fs::symlink_metadata(project.vault.join("linked-dir")).is_err());
@@ -1629,6 +1654,112 @@ fn successful_hook_worktree_mutation_rolls_back_commit_markdown_and_index() {
     );
     assert_eq!(memory_file_count(&project.vault), 0);
     assert!(!project.vault.join("hook-output.md").exists());
+    assert_git_clean(&project);
+}
+
+#[cfg(unix)]
+#[test]
+fn successful_hook_staged_tree_injection_rolls_back_exact_commit_and_index() {
+    let project = TempProject::new("git-hook-staged-tree-rollback");
+    project.init_rem("local");
+    let head = project.head();
+    let index_before = fs::read(project.vault.join(".rem/cache/index.sqlite")).unwrap();
+
+    let hook = project.vault.join(".git/hooks/pre-commit");
+    fs::write(
+        &hook,
+        "#!/bin/sh\nprintf 'staged hook injection\\n' > hook-staged.md\ngit add -- hook-staged.md\nexit 0\n",
+    )
+    .unwrap();
+    let mut permissions = fs::metadata(&hook).unwrap().permissions();
+    permissions.set_mode(0o755);
+    fs::set_permissions(&hook, permissions).unwrap();
+
+    let error = project.rem_err(&[
+        "add",
+        "--short",
+        "# Hook staged tree mutation\nrollback the forged commit",
+    ]);
+    assert!(
+        error.contains("Git hooks changed the commit or commit topology"),
+        "unexpected error: {error}"
+    );
+    assert_eq!(project.head(), head);
+    assert_eq!(
+        fs::read(project.vault.join(".rem/cache/index.sqlite")).unwrap(),
+        index_before
+    );
+    assert_eq!(memory_file_count(&project.vault), 0);
+    assert!(!project.vault.join("hook-staged.md").exists());
+    assert_git_clean(&project);
+}
+
+#[cfg(unix)]
+#[test]
+fn post_commit_hook_extra_commit_rolls_back_exact_head_markdown_and_index() {
+    let project = TempProject::new("git-post-commit-topology-rollback");
+    project.init_rem("local");
+    let head_before = project.head();
+    let markdown_before = tracked_markdown_snapshot(&project);
+    let index_before = fs::read(project.vault.join(".rem/cache/index.sqlite")).unwrap();
+
+    let hook = project.vault.join(".git/hooks/post-commit");
+    fs::write(
+        &hook,
+        "#!/bin/sh\n\
+guard=\"$(git rev-parse --git-path rem-post-commit-guard)\"\n\
+marker=\"$(git rev-parse --git-path rem-post-commit-extra-head)\"\n\
+if test -f \"$guard\"; then\n\
+  exit 0\n\
+fi\n\
+: > \"$guard\"\n\
+printf 'post-commit topology mutation\\n' > post-commit-extra.md\n\
+git add -- post-commit-extra.md\n\
+git -c user.name=rem-hook -c user.email=rem-hook@example.invalid \\\n  commit -m 'hook: inject extra commit'\n\
+hook_status=$?\n\
+if test \"$hook_status\" -eq 0; then\n\
+  git rev-parse HEAD > \"$marker\"\n\
+fi\n\
+rm -f \"$guard\"\n\
+exit \"$hook_status\"\n",
+    )
+    .unwrap();
+    let mut permissions = fs::metadata(&hook).unwrap().permissions();
+    permissions.set_mode(0o755);
+    fs::set_permissions(&hook, permissions).unwrap();
+
+    let error = project.rem_err(&[
+        "add",
+        "--short",
+        "# Hook topology mutation\nrollback every transaction artifact",
+    ]);
+    assert!(
+        error.contains("Git hooks changed the commit or commit topology"),
+        "unexpected error: {error}"
+    );
+
+    let injected_commit =
+        fs::read_to_string(project.vault.join(".git/rem-post-commit-extra-head")).unwrap();
+    let injected_commit = injected_commit.trim();
+    assert_ne!(injected_commit, head_before);
+    assert!(
+        TempProject::git_in(
+            &["cat-file", "-e", &format!("{injected_commit}^{{commit}}")],
+            &project.vault,
+        )
+        .status
+        .success(),
+        "post-commit hook did not leave evidence of its injected commit"
+    );
+
+    assert_eq!(project.head(), head_before);
+    assert_eq!(tracked_markdown_snapshot(&project), markdown_before);
+    assert_eq!(
+        fs::read(project.vault.join(".rem/cache/index.sqlite")).unwrap(),
+        index_before
+    );
+    assert_eq!(memory_file_count(&project.vault), 0);
+    assert!(!project.vault.join("post-commit-extra.md").exists());
     assert_git_clean(&project);
 }
 
@@ -2010,133 +2141,72 @@ fn conflict_list_show_filters_alias_and_doctor_are_actionable() {
 }
 
 #[test]
-fn accepted_conflict_is_hidden_and_reopens_when_evidence_changes() {
-    let project = TempProject::new("conflict-accept-reopen");
+fn conflict_batch_queue_is_non_blocking_and_stales_when_evidence_changes() {
+    let project = TempProject::new("conflict-batch-queue");
     project.init_rem("local");
-    project.rem_ok(&[
+    let first = added_id(&project.rem_ok(&[
         "add",
         "--long",
         "# Editor A\n@fact User | PREFERS | Vim | valid_from=2020-01-01",
-    ]);
-    project.rem_ok(&[
+    ]));
+    let second = added_id(&project.rem_ok(&[
         "add",
         "--long",
         "# Editor B\n@fact User | PREFERS | Helix | valid_from=2021-01-01",
-    ]);
+    ]));
     let listed = project.rem_ok(&["conflict", "list"]);
     let conflict_id = conflict_id_for_kind(&listed, "exclusive-current-conflict");
     assert!(listed.contains(&format!("{conflict_id}\topen\t")));
 
-    let head = project.head();
-    let invalid_reason =
-        project.rem_err(&["conflict", "accept", &conflict_id, "--reason", "two\nlines"]);
-    assert!(invalid_reason.contains("reason must be a non-empty single line"));
-    assert_eq!(project.head(), head);
-
-    let accepted = project.rem_ok(&[
-        "conflict",
-        "accept",
-        &conflict_id,
-        "--reason",
-        "both are intentional",
-    ]);
-    assert!(accepted.contains(&format!("accepted {conflict_id}")));
-    assert_eq!(
-        project.last_commit_subject(),
-        format!("rem: accept conflict {conflict_id}")
-    );
-    let decision_path = project
+    let batch_id = create_open_conflict_batch(&project);
+    let batch_item = project
         .vault
-        .join("conflicts")
+        .join("conflicts/batches")
+        .join(&batch_id)
+        .join("items")
         .join(format!("{conflict_id}.md"));
-    let decision = fs::read_to_string(&decision_path).unwrap();
-    assert!(decision.contains(&format!("conflict_id: {conflict_id}")));
-    assert!(decision.contains("decision: keep-both"));
-    assert!(decision.contains("reason: both are intentional"));
+    let queued = fs::read_to_string(&batch_item).unwrap();
+    assert!(queued.contains("decision: null"));
+    assert!(queued.contains("human_decided_by: null"));
+    let status = project.rem_ok(&["conflict", "batch", "status", &batch_id]);
+    assert!(status.contains("state: draft"));
+    assert!(status.contains("ready: false"));
+    assert!(status.contains("unreviewed"));
+    let unready = project.rem_err(&["conflict", "batch", "plan", &batch_id]);
+    assert!(unready.contains("has no human decision"));
+    assert!(unready.contains("is not ready"));
+    let non_tty = project.rem_err(&["conflict", "batch", "review", &batch_id]);
+    assert!(non_tty.contains("requires an interactive terminal"));
+    assert!(project.rem_ok(&["show", &first]).contains("status: active"));
     assert!(
         project
-            .tracked_files()
-            .contains(&format!("conflicts/{conflict_id}.md"))
+            .rem_ok(&["show", &second])
+            .contains("status: active")
     );
-
-    assert!(project.rem_ok(&["conflict", "list"]).is_empty());
-    let all = project.rem_ok(&["conflict", "list", "--all"]);
-    assert!(all.contains(&format!("{conflict_id}\taccepted\t")));
-    let shown = project.rem_ok(&["conflict", "show", &conflict_id]);
-    assert!(shown.contains("status: accepted"));
-    assert!(shown.contains("decision: keep-both"));
-    assert!(shown.contains("reason: both are intentional"));
-    let evidence = shown
-        .lines()
-        .find_map(|line| line.strip_prefix("evidence_hash: "))
-        .unwrap();
-    let accepted_evidence = shown
-        .lines()
-        .find_map(|line| line.strip_prefix("accepted_evidence_hash: "))
-        .unwrap();
-    assert_eq!(evidence, accepted_evidence);
-    assert!(
-        project
-            .rem_ok(&["doctor"])
-            .contains("semantic conflicts are clear")
-    );
-    project.rem_ok(&["rebuild"]);
-    assert!(project.rem_ok(&["conflict", "list"]).is_empty());
+    assert!(project.rem_ok(&["conflict", "list"]).contains(&conflict_id));
 
     project.rem_ok(&[
         "add",
         "--long",
         "# Editor C\n@fact User | PREFERS | Emacs | valid_from=2022-01-01",
     ]);
-    let reopened = project.rem_ok(&["conflict", "list"]);
-    assert!(reopened.contains(&format!("{conflict_id}\treopened\t")));
-    let shown = project.rem_ok(&["conflict", "show", &conflict_id]);
-    assert!(shown.contains("status: reopened"));
-    let evidence = shown
-        .lines()
-        .find_map(|line| line.strip_prefix("evidence_hash: "))
-        .unwrap();
-    let accepted_evidence = shown
-        .lines()
-        .find_map(|line| line.strip_prefix("accepted_evidence_hash: "))
-        .unwrap();
-    assert_ne!(evidence, accepted_evidence);
-    assert!(shown.contains("reason: both are intentional"));
+    let stale = project.rem_ok(&["conflict", "batch", "status", &batch_id]);
+    assert!(stale.contains("stale"));
+    let stale_plan = project.rem_err(&["conflict", "batch", "plan", &batch_id]);
+    assert!(stale_plan.contains("evidence changed"));
+    assert!(stale_plan.contains("batch") && stale_plan.contains("stale"));
+    assert!(project.rem_ok(&["show", &first]).contains("status: active"));
     assert!(
         project
-            .rem_ok(&["doctor"])
-            .contains("semantic conflicts pending: 1")
+            .rem_ok(&["show", &second])
+            .contains("status: active")
     );
-
-    project.rem_ok(&[
-        "conflict",
-        "accept",
-        &conflict_id,
-        "--reason",
-        "both are intentional",
-    ]);
-    assert!(project.rem_ok(&["conflict", "list"]).is_empty());
-    assert!(
-        project
-            .rem_ok(&["conflict", "list", "--all"])
-            .contains(&format!("{conflict_id}\taccepted\t"))
-    );
-    let head = project.head();
-    let no_op = project.rem_ok(&[
-        "conflict",
-        "accept",
-        &conflict_id,
-        "--reason",
-        "both are intentional",
-    ]);
-    assert!(no_op.contains(&format!("no-op {conflict_id}")));
-    assert_eq!(project.head(), head);
     assert_git_clean(&project);
 }
 
 #[test]
-fn resolving_an_accepted_conflict_removes_its_decision() {
-    let project = TempProject::new("resolve-accepted-conflict");
+fn non_tty_resolution_cannot_bypass_batch_review() {
+    let project = TempProject::new("non-tty-resolve");
     project.init_rem("local");
     let kept = added_id(&project.rem_ok(&["add", "# Same\nintentional duplicate"]));
     let archived = added_id(&project.rem_ok(&["add", "# Same\nintentional duplicate"]));
@@ -2144,35 +2214,36 @@ fn resolving_an_accepted_conflict_removes_its_decision() {
         &project.rem_ok(&["conflict", "list"]),
         "exact-active-duplicate",
     );
-    project.rem_ok(&["conflict", "accept", &conflict_id]);
-    let decision_path = project
-        .vault
-        .join("conflicts")
-        .join(format!("{conflict_id}.md"));
-    assert!(decision_path.is_file());
-    assert!(project.rem_ok(&["conflict", "list"]).is_empty());
-
-    project.rem_ok(&["conflict", "resolve", &conflict_id, "--keep", &kept]);
-
-    assert!(!decision_path.exists());
-    assert!(project.rem_ok(&["conflict", "list", "--all"]).is_empty());
+    let head = project.head();
+    let rejected = project.rem_err(&["conflict", "resolve", &conflict_id, "--keep", &kept]);
+    assert!(rejected.contains("conflict resolve requires an interactive terminal"));
+    assert_eq!(project.head(), head);
+    assert!(project.rem_ok(&["conflict", "list"]).contains(&conflict_id));
+    assert!(project.rem_ok(&["show", &kept]).contains("status: active"));
     assert!(
         project
             .rem_ok(&["show", &archived])
-            .contains("status: archived")
+            .contains("status: active")
     );
+
+    let batch_id = create_open_conflict_batch(&project);
+    let status = project.rem_ok(&["conflict", "batch", "status", &batch_id]);
+    assert!(status.contains("unreviewed"));
+    assert!(status.contains("ready: false"));
+    assert!(project.rem_ok(&["conflict", "list"]).contains(&conflict_id));
+    assert!(project.rem_ok(&["show", &kept]).contains("status: active"));
     assert!(
-        !project
-            .tracked_files()
-            .contains(&format!("conflicts/{conflict_id}.md"))
+        project
+            .rem_ok(&["show", &archived])
+            .contains("status: active")
     );
     assert_git_clean(&project);
 }
 
 #[cfg(unix)]
 #[test]
-fn acceptance_commit_failure_rolls_back_decision_and_index() {
-    let project = TempProject::new("accept-rollback");
+fn batch_create_commit_failure_rolls_back_ledger_and_index() {
+    let project = TempProject::new("batch-create-rollback");
     project.init_rem("local");
     project.rem_ok(&["add", "# Same\nrollback acceptance"]);
     project.rem_ok(&["add", "# Same\nrollback acceptance"]);
@@ -2180,10 +2251,6 @@ fn acceptance_commit_failure_rolls_back_decision_and_index() {
         &project.rem_ok(&["conflict", "list"]),
         "exact-active-duplicate",
     );
-    let decision_path = project
-        .vault
-        .join("conflicts")
-        .join(format!("{conflict_id}.md"));
     let index_path = project.vault.join(".rem/cache/index.sqlite");
     let index_before = fs::read(&index_path).unwrap();
     let head = project.head();
@@ -2193,11 +2260,11 @@ fn acceptance_commit_failure_rolls_back_decision_and_index() {
     permissions.set_mode(0o755);
     fs::set_permissions(&hook, permissions).unwrap();
 
-    let error = project.rem_err(&["conflict", "accept", &conflict_id]);
+    let error = project.rem_err(&["conflict", "batch", "create", "--all-open"]);
     assert!(error.contains("git commit failed"));
     assert_eq!(project.head(), head);
     assert_eq!(fs::read(&index_path).unwrap(), index_before);
-    assert!(!decision_path.exists());
+    assert!(!project.tracked_files().contains("conflicts/batches/"));
     assert!(
         project
             .rem_ok(&["conflict", "list"])
@@ -2208,8 +2275,8 @@ fn acceptance_commit_failure_rolls_back_decision_and_index() {
 
 #[cfg(unix)]
 #[test]
-fn accepted_resolution_failure_restores_decision_markdown_and_index() {
-    let project = TempProject::new("accepted-resolve-rollback");
+fn non_tty_batch_review_cannot_create_decisions() {
+    let project = TempProject::new("batch-review-non-tty");
     project.init_rem("local");
     let kept = added_id(&project.rem_ok(&["add", "# Same\nresolve rollback"]));
     let other = added_id(&project.rem_ok(&["add", "# Same\nresolve rollback"]));
@@ -2217,39 +2284,29 @@ fn accepted_resolution_failure_restores_decision_markdown_and_index() {
         &project.rem_ok(&["conflict", "list"]),
         "exact-active-duplicate",
     );
-    project.rem_ok(&["conflict", "accept", &conflict_id, "--reason", "keep both"]);
-    let decision_path = project
-        .vault
-        .join("conflicts")
-        .join(format!("{conflict_id}.md"));
-    let decision_before = fs::read(&decision_path).unwrap();
+    let batch_id = create_open_conflict_batch(&project);
     let index_path = project.vault.join(".rem/cache/index.sqlite");
     let index_before = fs::read(&index_path).unwrap();
     let head = project.head();
-    let hook = project.vault.join(".git/hooks/pre-commit");
-    fs::write(&hook, "#!/bin/sh\nexit 1\n").unwrap();
-    let mut permissions = fs::metadata(&hook).unwrap().permissions();
-    permissions.set_mode(0o755);
-    fs::set_permissions(&hook, permissions).unwrap();
-
-    let error = project.rem_err(&["conflict", "resolve", &conflict_id, "--keep", &kept]);
-    assert!(error.contains("git commit failed"));
+    let error = project.rem_err(&["conflict", "batch", "review", &batch_id]);
+    assert!(error.contains("requires an interactive terminal"));
     assert_eq!(project.head(), head);
     assert_eq!(fs::read(&index_path).unwrap(), index_before);
-    assert_eq!(fs::read(&decision_path).unwrap(), decision_before);
-    assert!(project.rem_ok(&["conflict", "list"]).is_empty());
     assert!(
         project
-            .rem_ok(&["conflict", "list", "--all"])
-            .contains(&format!("{conflict_id}\taccepted\t"))
+            .rem_ok(&["conflict", "list"])
+            .contains(&format!("{conflict_id}\topen\t"))
     );
     assert!(project.rem_ok(&["show", &kept]).contains("status: active"));
     assert!(project.rem_ok(&["show", &other]).contains("status: active"));
+    let status = project.rem_ok(&["conflict", "batch", "status", &batch_id]);
+    assert!(status.contains("unreviewed"));
+    assert!(status.contains("ready: false"));
     assert_git_clean(&project);
 }
 
 #[test]
-fn conflict_accept_refreshes_external_edits_before_writing_decision() {
+fn conflict_accept_rejects_legacy_external_flags_before_writes() {
     let project = TempProject::new("accept-stale-external");
     project.init_rem("local");
     project.rem_ok(&["add", "# Same\nstale acceptance"]);
@@ -2271,7 +2328,7 @@ fn conflict_accept_refreshes_external_edits_before_writing_decision() {
     let head = project.head();
 
     let error = project.rem_err(&["conflict", "accept", &conflict_id, "--accept-external"]);
-    assert!(error.contains("no semantic conflict found"));
+    assert!(error.contains("conflict accept requires an interactive terminal"));
     assert_eq!(project.head(), head);
     assert!(
         fs::read_to_string(&changed_path)
@@ -2314,8 +2371,8 @@ fn malformed_external_conflict_decision_blocks_commit_without_replacing_index() 
     let head = project.head();
 
     let error = project.rem_err(&["commit", "--accept-external", "--non-interactive"]);
-    assert!(error.contains("reindex produced 1 diagnostics"));
-    assert!(error.contains("conflict decision is invalid"));
+    assert!(error.contains("reindex produced 2 diagnostics"), "{error}");
+    assert!(error.contains("conflict decision is invalid"), "{error}");
     assert_eq!(project.head(), head);
     assert_eq!(fs::read(&index_path).unwrap(), index_before);
     assert!(decision_path.is_file());
@@ -2332,7 +2389,7 @@ fn malformed_external_conflict_decision_blocks_commit_without_replacing_index() 
 }
 
 #[test]
-fn resolving_duplicate_conflict_archives_every_loser_in_one_commit() {
+fn duplicate_conflict_batch_preserves_every_source_until_review() {
     let project = TempProject::new("resolve-duplicate");
     project.init_rem("local");
     let first = added_id(&project.rem_ok(&["add", "# Same\nidentical"]));
@@ -2344,7 +2401,7 @@ fn resolving_duplicate_conflict_archives_every_loser_in_one_commit() {
     let index_before = fs::read(project.vault.join(".rem/cache/index.sqlite")).unwrap();
 
     let invalid = project.rem_err(&["conflict", "resolve", &conflict_id, "--keep", "missing"]);
-    assert!(invalid.contains("does not identify a memory"));
+    assert!(invalid.contains("conflict resolve requires an interactive terminal"));
     assert_eq!(project.head(), head);
     assert_eq!(
         fs::read(project.vault.join(".rem/cache/index.sqlite")).unwrap(),
@@ -2360,46 +2417,42 @@ fn resolving_duplicate_conflict_archives_every_loser_in_one_commit() {
         "--at",
         "1",
     ]);
-    assert!(invalid_time.contains("--at only applies"));
+    assert!(invalid_time.contains("conflict resolve requires an interactive terminal"));
     assert_eq!(project.head(), head);
 
-    let resolved = project.rem_ok(&["conflict", "resolve", &conflict_id, "--keep", &kept]);
-    assert!(resolved.contains(&format!("resolved {conflict_id}")));
-    assert!(resolved.contains(&format!("kept={kept}")));
-    assert!(resolved.contains("archived=2"));
-    assert!(resolved.contains("expired=0"));
-    assert_ne!(project.head(), head);
+    let rejected = project.rem_err(&["conflict", "resolve", &conflict_id, "--keep", &kept]);
+    assert!(rejected.contains("conflict resolve requires an interactive terminal"));
+    assert_eq!(project.head(), head);
     assert_eq!(
-        project.last_commit_subject(),
-        format!("rem: resolve duplicate conflict {conflict_id} keep memory {kept}")
+        fs::read(project.vault.join(".rem/cache/index.sqlite")).unwrap(),
+        index_before
     );
-    assert!(project.rem_ok(&["conflict", "list"]).is_empty());
+
+    let batch_id = create_open_conflict_batch(&project);
+    assert!(project.rem_ok(&["conflict", "list"]).contains(&conflict_id));
     assert!(project.rem_ok(&["show", &kept]).contains("status: active"));
+    assert!(project.rem_ok(&["show", &first]).contains("status: active"));
+    assert!(project.rem_ok(&["show", &third]).contains("status: active"));
     assert!(
         project
-            .rem_ok(&["show", &first])
-            .contains("status: archived")
+            .rem_ok(&["conflict", "batch", "status", &batch_id])
+            .contains("unreviewed")
     );
     assert!(
         project
-            .rem_ok(&["show", &third])
-            .contains("status: archived")
+            .rem_err(&["conflict", "batch", "plan", &batch_id])
+            .contains("has no human decision")
     );
     assert!(
         project
             .rem_ok(&["doctor"])
-            .contains("semantic conflicts are clear")
+            .contains("semantic conflicts pending: 1")
     );
-
-    let resolved_head = project.head();
-    let stale = project.rem_err(&["conflict", "resolve", &conflict_id, "--keep", &kept]);
-    assert!(stale.contains("no semantic conflict found"));
-    assert_eq!(project.head(), resolved_head);
     assert_git_clean(&project);
 }
 
 #[test]
-fn resolving_semantic_conflict_expires_only_competing_objects() {
+fn semantic_conflict_batch_preserves_competing_facts_until_review() {
     let project = TempProject::new("resolve-semantic");
     project.init_rem("local");
     let vim_a = added_id(&project.rem_ok(&[
@@ -2425,7 +2478,8 @@ fn resolving_semantic_conflict_expires_only_competing_objects() {
         "exclusive-current-conflict",
     );
 
-    let resolved = project.rem_ok(&[
+    let head = project.head();
+    let rejected = project.rem_err(&[
         "conflict",
         "resolve",
         &conflict_id,
@@ -2434,10 +2488,15 @@ fn resolving_semantic_conflict_expires_only_competing_objects() {
         "--at",
         "2025-01-01T12:34:56Z",
     ]);
-    assert!(resolved.contains("archived=0"));
-    assert!(resolved.contains("expired=1"));
-    assert!(resolved.contains(&helix_fact));
-    assert!(project.rem_ok(&["conflict", "list"]).is_empty());
+    assert!(rejected.contains("conflict resolve requires an interactive terminal"));
+    assert_eq!(project.head(), head);
+    let batch_id = create_open_conflict_batch(&project);
+    assert!(project.rem_ok(&["conflict", "list"]).contains(&conflict_id));
+    assert!(
+        project
+            .rem_ok(&["facts", "--entity", "User"])
+            .contains(&helix)
+    );
 
     let conn = rusqlite::Connection::open(&index_path).unwrap();
     let current_vim = conn
@@ -2452,29 +2511,27 @@ fn resolving_semantic_conflict_expires_only_competing_objects() {
         .query_row(
             "SELECT expired_at FROM semantic_facts WHERE id = ?1",
             [&helix_fact],
-            |row| row.get::<_, String>(0),
+            |row| row.get::<_, Option<String>>(0),
         )
         .unwrap();
     assert_eq!(current_vim, 2);
-    assert_eq!(expired_helix, "2025-01-01T12:34:56Z");
+    assert_eq!(expired_helix, None);
     drop(conn);
 
     let current = project.rem_ok(&["facts", "--entity", "User"]);
     assert!(current.contains(&vim_a));
     assert!(current.contains(&vim_b));
-    assert!(!current.contains(&helix));
-    let historical = project.rem_ok(&["facts", "--entity", "User", "--all"]);
-    assert!(historical.contains(&helix));
-    assert!(historical.contains("2025-01-01T12:34:56Z"));
-    assert_eq!(
-        project.last_commit_subject(),
-        format!("rem: resolve semantic conflict {conflict_id} keep fact {keep_fact}")
+    assert!(current.contains(&helix));
+    assert!(
+        project
+            .rem_ok(&["conflict", "batch", "status", &batch_id])
+            .contains("unreviewed")
     );
     assert_git_clean(&project);
 }
 
 #[test]
-fn semantic_resolution_handles_same_memory_and_mixed_time_formats() {
+fn mixed_time_semantic_batch_leaves_source_body_unchanged_until_review() {
     let project = TempProject::new("resolve-mixed-time");
     project.init_rem("local");
     let memory_id = added_id(&project.rem_ok(&[
@@ -2490,7 +2547,7 @@ fn semantic_resolution_handles_same_memory_and_mixed_time_formats() {
         "exclusive-current-conflict",
     );
 
-    let resolved = project.rem_ok(&[
+    let rejected = project.rem_err(&[
         "conflict",
         "resolve",
         &conflict_id,
@@ -2499,27 +2556,29 @@ fn semantic_resolution_handles_same_memory_and_mixed_time_formats() {
         "--at",
         "2025-01-01T00:00:00Z",
     ]);
-    assert!(resolved.contains("expired=2"));
+    assert!(rejected.contains("conflict resolve requires an interactive terminal"));
+    let batch_id = create_open_conflict_batch(&project);
+    assert!(project.rem_ok(&["conflict", "list"]).contains(&conflict_id));
     let shown = project.rem_ok(&["show", &memory_id]);
     assert!(shown.contains("@fact User | WORKS_AT | KeepCo | valid_from=2020-01-01"));
-    assert!(
-        shown.contains("@fact User | WORKS_AT | UnixCo | valid_from=1 | expired_at=1735689600")
-    );
-    assert!(shown.contains(
-        "@fact User | WORKS_AT | IsoCo | valid_from=2019-01-01 | expired_at=2025-01-01T00:00:00Z"
-    ));
+    assert!(shown.contains("@fact User | WORKS_AT | UnixCo | valid_from=1"));
+    assert!(shown.contains("@fact User | WORKS_AT | IsoCo | valid_from=2019-01-01"));
+    assert!(!shown.contains("expired_at="));
     assert_eq!(
         semantic_learned_at_rows(&index_path, &memory_id),
         learned_before
     );
-    assert!(project.rem_ok(&["conflict", "list"]).is_empty());
+    assert!(
+        project
+            .rem_ok(&["conflict", "batch", "status", &batch_id])
+            .contains("unreviewed")
+    );
     assert_git_clean(&project);
 }
 
-#[cfg(unix)]
 #[test]
-fn semantic_resolution_failures_roll_back_markdown_index_and_git() {
-    let project = TempProject::new("resolve-rollback");
+fn non_tty_semantic_resolution_inputs_never_create_human_decisions() {
+    let project = TempProject::new("resolve-non-tty");
     project.init_rem("local");
     let old = added_id(&project.rem_ok(&[
         "add",
@@ -2537,53 +2596,28 @@ fn semantic_resolution_failures_roll_back_markdown_index_and_git() {
         &project.rem_ok(&["conflict", "list"]),
         "exclusive-current-conflict",
     );
+    let old_before = project.rem_ok(&["show", &old]);
     let head = project.head();
     let index_before = fs::read(&index_path).unwrap();
-    let old_before = project.rem_ok(&["show", &old]);
+    for at in ["2019-01-01", "9999-01-01", "2025-01-01"] {
+        let rejected = project.rem_err(&[
+            "conflict",
+            "resolve",
+            &conflict_id,
+            "--keep",
+            &keep_fact,
+            "--at",
+            at,
+        ]);
+        assert!(rejected.contains("conflict resolve requires an interactive terminal"));
+        assert_eq!(project.head(), head);
+        assert_eq!(fs::read(&index_path).unwrap(), index_before);
+        assert_eq!(project.rem_ok(&["show", &old]), old_before);
+    }
 
-    let too_early = project.rem_err(&[
-        "conflict",
-        "resolve",
-        &conflict_id,
-        "--keep",
-        &keep_fact,
-        "--at",
-        "2019-01-01",
-    ]);
-    assert!(too_early.contains("expired_at must be later than valid_from"));
-    assert_eq!(project.head(), head);
-    assert_eq!(fs::read(&index_path).unwrap(), index_before);
-    assert_eq!(project.rem_ok(&["show", &old]), old_before);
-
-    let future = project.rem_err(&[
-        "conflict",
-        "resolve",
-        &conflict_id,
-        "--keep",
-        &keep_fact,
-        "--at",
-        "9999-01-01",
-    ]);
-    assert!(future.contains("is in the future"));
-    assert_eq!(project.head(), head);
-
-    let hook = project.vault.join(".git/hooks/pre-commit");
-    fs::write(&hook, "#!/bin/sh\nexit 1\n").unwrap();
-    let mut permissions = fs::metadata(&hook).unwrap().permissions();
-    permissions.set_mode(0o755);
-    fs::set_permissions(&hook, permissions).unwrap();
-    let commit_failure = project.rem_err(&[
-        "conflict",
-        "resolve",
-        &conflict_id,
-        "--keep",
-        &keep_fact,
-        "--at",
-        "2025-01-01",
-    ]);
-    assert!(commit_failure.contains("git commit failed"));
-    assert_eq!(project.head(), head);
-    assert_eq!(fs::read(&index_path).unwrap(), index_before);
+    let batch_id = create_open_conflict_batch(&project);
+    let unready = project.rem_err(&["conflict", "batch", "plan", &batch_id]);
+    assert!(unready.contains("has no human decision"));
     assert_eq!(project.rem_ok(&["show", &old]), old_before);
     assert!(project.rem_ok(&["conflict", "list"]).contains(&conflict_id));
     assert_git_clean(&project);
@@ -2619,7 +2653,7 @@ fn conflict_resolution_refreshes_external_edits_before_writing() {
         &kept,
         "--accept-external",
     ]);
-    assert!(stale.contains("no semantic conflict found"));
+    assert!(stale.contains("conflict resolve requires an interactive terminal"));
     assert_eq!(project.head(), head);
     assert!(
         fs::read_to_string(&changed_path)
@@ -2664,8 +2698,7 @@ fn conflict_resolution_restores_external_edits_before_selecting_members() {
         &kept,
         "--non-interactive",
     ]);
-    assert!(blocked.contains("external vault changes detected"));
-    assert!(blocked.contains("--accept-external"));
+    assert!(blocked.contains("conflict resolve requires an interactive terminal"));
     assert_eq!(project.head(), head);
     assert!(
         fs::read_to_string(&loser_path)
@@ -2673,7 +2706,7 @@ fn conflict_resolution_restores_external_edits_before_selecting_members() {
             .contains("manual change")
     );
 
-    let resolved = project.rem_ok(&[
+    let rejected_restore = project.rem_err(&[
         "conflict",
         "resolve",
         &conflict_id,
@@ -2682,17 +2715,36 @@ fn conflict_resolution_restores_external_edits_before_selecting_members() {
         "--restore-external",
         "--non-interactive",
     ]);
-    assert!(resolved.contains("archived=1"));
-    let archived = project.rem_ok(&["show", &loser]);
-    assert!(archived.contains("status: archived"));
-    assert!(archived.contains("# Same\nrestore me"));
-    assert!(!archived.contains("manual change"));
-    assert!(project.rem_ok(&["conflict", "list"]).is_empty());
+    assert!(rejected_restore.contains("conflict resolve requires an interactive terminal"));
+    assert!(
+        fs::read_to_string(&loser_path)
+            .unwrap()
+            .contains("manual change")
+    );
+
+    let restore_approval = format!("commit:{}", project.vault.display());
+    project.rem_ok(&[
+        "commit",
+        "--restore-external",
+        "--approve-restore-external",
+        &restore_approval,
+    ]);
+    let batch_id = create_open_conflict_batch(&project);
+    assert!(project.rem_ok(&["show", &loser]).contains("status: active"));
+    let queued = project.rem_ok(&["show", &loser]);
+    assert!(queued.contains("# Same\nrestore me"));
+    assert!(!queued.contains("manual change"));
+    assert!(project.rem_ok(&["conflict", "list"]).contains(&conflict_id));
+    assert!(
+        project
+            .rem_ok(&["conflict", "batch", "status", &batch_id])
+            .contains("unreviewed")
+    );
     assert_git_clean(&project);
 }
 
 #[test]
-fn duplicate_and_semantic_conflicts_resolve_as_independent_chain_steps() {
+fn overlapping_conflicts_fail_batch_creation_without_source_mutation() {
     let project = TempProject::new("resolve-conflict-chain");
     project.init_rem("local");
     let body = "# Employment\n@fact User | WORKS_AT | OldCo | valid_from=2020-01-01\n@fact User | WORKS_AT | NewCo | valid_from=2021-01-01";
@@ -2710,48 +2762,35 @@ fn duplicate_and_semantic_conflicts_resolve_as_independent_chain_steps() {
 
     let head = project.head();
     let index_before = fs::read(project.vault.join(".rem/cache/index.sqlite")).unwrap();
-    let ambiguous = project.rem_err(&["conflict", "resolve", "conflict-", "--keep", &kept]);
-    assert!(ambiguous.contains("ambiguous across 2 conflicts"));
+    let overlapping = project.rem_err(&["conflict", "batch", "create", "--all-open"]);
+    assert!(
+        overlapping.contains("overlap source memory"),
+        "{overlapping}"
+    );
+    assert!(overlapping.contains(&duplicate_id));
+    assert!(overlapping.contains(&semantic_id));
     assert_eq!(project.head(), head);
     assert_eq!(
         fs::read(project.vault.join(".rem/cache/index.sqlite")).unwrap(),
         index_before
     );
 
-    project.rem_ok(&["conflict", "resolve", &duplicate_id, "--keep", &kept]);
     let after_duplicate = project.rem_ok(&["conflict", "list"]);
-    assert!(!after_duplicate.contains(&duplicate_id));
+    assert!(after_duplicate.contains(&duplicate_id));
     assert!(after_duplicate.contains(&semantic_id));
-    assert_eq!(after_duplicate.lines().count(), 1);
+    assert_eq!(after_duplicate.lines().count(), 2);
     assert!(
         project
             .rem_ok(&["doctor"])
-            .contains("semantic conflicts pending: 1")
+            .contains("semantic conflicts pending: 2")
     );
     assert!(
         project
             .rem_ok(&["show", &archived])
-            .contains("status: archived")
+            .contains("status: active")
     );
-
-    let index_path = project.vault.join(".rem/cache/index.sqlite");
-    let keep_fact = semantic_fact_id(&index_path, &kept, "NewCo");
-    project.rem_ok(&[
-        "conflict",
-        "resolve",
-        &semantic_id,
-        "--keep",
-        &keep_fact,
-        "--at",
-        "2025-01-01",
-    ]);
-
-    assert!(project.rem_ok(&["conflict", "list"]).is_empty());
-    assert!(
-        project
-            .rem_ok(&["doctor"])
-            .contains("semantic conflicts are clear")
-    );
+    assert!(project.rem_ok(&["show", &kept]).contains("status: active"));
+    assert!(!project.vault.join("conflicts/batches").exists());
     assert_git_clean(&project);
 }
 
@@ -2766,27 +2805,24 @@ fn duplicate_resolution_crosses_short_and_long_storage() {
         "exact-active-duplicate",
     );
 
-    project.rem_ok(&["conflict", "resolve", &conflict_id, "--keep", &long]);
+    let batch_id = create_open_conflict_batch(&project);
+
+    assert!(project.rem_ok(&["show", &short]).contains("status: active"));
+    assert!(project.rem_ok(&["show", &long]).contains("status: active"));
+    assert!(project.rem_ok(&["conflict", "list"]).contains(&conflict_id));
 
     let kept = project.rem_ok(&["show", &long]);
-    let archived = project.rem_ok(&["show", &short]);
+    let queued = project.rem_ok(&["show", &short]);
     assert!(kept.contains("type: long"));
     assert!(kept.contains("status: active"));
-    assert!(archived.contains("type: short"));
-    assert!(archived.contains("status: archived"));
+    assert!(queued.contains("type: short"));
+    assert!(queued.contains("status: active"));
     assert!(
         project
             .vault
-            .join("archive")
-            .join(format!("{short}.md"))
-            .is_file()
-    );
-    assert!(
-        !project
-            .vault
             .join("memories/short")
             .join(format!("{short}.md"))
-            .exists()
+            .is_file()
     );
     assert!(
         project
@@ -2795,7 +2831,11 @@ fn duplicate_resolution_crosses_short_and_long_storage() {
             .join(format!("{long}.md"))
             .is_file()
     );
-    assert!(project.rem_ok(&["conflict", "list"]).is_empty());
+    assert!(
+        project
+            .rem_ok(&["conflict", "batch", "status", &batch_id])
+            .contains("unreviewed")
+    );
     assert_git_clean(&project);
 }
 
@@ -2849,10 +2889,12 @@ fn conflict_resolution_rejects_cache_only_conflict_ids() {
     conn.execute(
         "INSERT INTO semantic_conflict_members (
              conflict_id, ordinal, memory_id, memory_path, memory_title, excerpt,
+             memory_type, memory_kind, tags, body_hash, source, source_id,
              fact_id, object_id, object_value, valid_from, valid_to, learned_at,
              expired_at, confidence, line_number
          )
          SELECT ?1, ordinal, memory_id, memory_path, memory_title, excerpt,
+                memory_type, memory_kind, tags, body_hash, source, source_id,
                 fact_id, object_id, object_value, valid_from, valid_to, learned_at,
                 expired_at, confidence, line_number
          FROM semantic_conflict_members WHERE conflict_id = ?2",
@@ -2862,15 +2904,24 @@ fn conflict_resolution_rejects_cache_only_conflict_ids() {
     drop(conn);
     assert!(project.rem_ok(&["conflict", "list"]).contains(fake_id));
 
-    let head = project.head();
     let kept_before = project.rem_ok(&["show", &kept]);
     let other_before = project.rem_ok(&["show", &other]);
-    let error = project.rem_err(&["conflict", "resolve", fake_id, "--keep", &kept]);
-    assert!(error.contains("no semantic conflict found"));
-    assert_eq!(project.head(), head);
+    let batch_id = create_open_conflict_batch(&project);
     assert_eq!(project.rem_ok(&["show", &kept]), kept_before);
     assert_eq!(project.rem_ok(&["show", &other]), other_before);
-    assert!(project.rem_ok(&["conflict", "list"]).contains(fake_id));
+    let listed = project.rem_ok(&["conflict", "list"]);
+    assert!(listed.contains(&real_id));
+    assert!(!listed.contains(fake_id));
+    let batch = fs::read_to_string(
+        project
+            .vault
+            .join("conflicts/batches")
+            .join(batch_id)
+            .join("batch.md"),
+    )
+    .unwrap();
+    assert!(batch.contains(&real_id));
+    assert!(!batch.contains(fake_id));
     assert_git_clean(&project);
 }
 
@@ -2900,16 +2951,24 @@ fn conflict_resolution_ignores_tampered_cached_members() {
     assert!(poisoned.contains(&decoy));
     assert!(!poisoned.contains(&loser));
 
-    project.rem_ok(&["conflict", "resolve", &conflict_id, "--keep", &kept]);
-
-    assert!(project.rem_ok(&["show", &kept]).contains("status: active"));
-    assert!(
-        project
-            .rem_ok(&["show", &loser])
-            .contains("status: archived")
-    );
+    let batch_id = create_open_conflict_batch(&project);
+    assert!(project.rem_ok(&["show", &loser]).contains("status: active"));
     assert!(project.rem_ok(&["show", &decoy]).contains("status: active"));
-    assert!(project.rem_ok(&["conflict", "list"]).is_empty());
+    assert!(project.rem_ok(&["show", &kept]).contains("status: active"));
+    assert!(project.rem_ok(&["show", &decoy]).contains("status: active"));
+    assert!(project.rem_ok(&["conflict", "list"]).contains(&conflict_id));
+    let batch_item = fs::read_to_string(
+        project
+            .vault
+            .join("conflicts/batches")
+            .join(batch_id)
+            .join("items")
+            .join(format!("{conflict_id}.md")),
+    )
+    .unwrap();
+    assert!(batch_item.contains(&kept));
+    assert!(batch_item.contains(&loser));
+    assert!(!batch_item.contains(&decoy));
     assert_git_clean(&project);
 }
 
@@ -2926,7 +2985,7 @@ fn unmerged_git_conflict_blocks_conflict_resolution_before_writes() {
     project.create_unmerged_conflict();
     let head = project.head();
 
-    let error = project.rem_err(&[
+    let rejected_flag = project.rem_err(&[
         "conflict",
         "resolve",
         &conflict_id,
@@ -2934,6 +2993,8 @@ fn unmerged_git_conflict_blocks_conflict_resolution_before_writes() {
         &kept,
         "--accept-external",
     ]);
+    assert!(rejected_flag.contains("conflict resolve requires an interactive terminal"));
+    let error = project.rem_err(&["conflict", "batch", "create", "--all-open"]);
     assert!(error.contains("unmerged Git conflict detected"));
     assert!(error.contains("conflict.md"));
     assert_eq!(project.head(), head);
@@ -2946,7 +3007,7 @@ fn unmerged_git_conflict_blocks_conflict_resolution_before_writes() {
 }
 
 #[test]
-fn transaction_lock_blocks_conflict_resolution_before_refresh() {
+fn transaction_lock_blocks_conflict_batch_creation_before_refresh() {
     let project = TempProject::new("resolve-transaction-lock");
     project.init_rem("local");
     let kept = added_id(&project.rem_ok(&["add", "# Same\nlock guard"]));
@@ -2959,7 +3020,7 @@ fn transaction_lock_blocks_conflict_resolution_before_refresh() {
     let lock = project.vault.join(".rem/tx/active.lock");
     fs::write(&lock, "adversarial-owner\n").unwrap();
 
-    let error = project.rem_err(&["conflict", "resolve", &conflict_id, "--keep", &kept]);
+    let error = project.rem_err(&["conflict", "batch", "create", "--all-open"]);
     assert!(error.contains("another rem transaction is active or a stale lock remains"));
     assert_eq!(project.head(), head);
     assert!(project.rem_ok(&["show", &kept]).contains("status: active"));
@@ -3409,7 +3470,7 @@ fn mutations_refuse_symlinked_memory_files() {
 
     let update = project.rem_err(&["update", &id, "# Updated\nshould not write"]);
     assert!(update.contains("refusing to mutate symlinked memory"));
-    let delete = project.rem_err(&["delete", "--hard", &id]);
+    let delete = project.rem_err(&["delete", "--hard", &id, "--approve-hard-delete", &id]);
     assert!(delete.contains("refusing to mutate symlinked memory"));
     let edit = project.rem_err(&["edit", &id]);
     assert!(edit.contains("refusing to mutate symlinked memory"));
@@ -3883,7 +3944,13 @@ fn append_and_supersede_are_explicit_and_preserve_provenance() {
     assert!(edit.contains("only active memories can be edited"));
     let promote = project.rem_err(&["promote", &old_id]);
     assert!(promote.contains("only active memories can be promoted"));
-    let delete = project.rem_err(&["delete", "--hard", &old_id]);
+    let delete = project.rem_err(&[
+        "delete",
+        "--hard",
+        &old_id,
+        "--approve-hard-delete",
+        &old_id,
+    ]);
     assert!(delete.contains("superseded memory"));
 
     let replacement_head = project.head();
@@ -4251,6 +4318,19 @@ fn assert_git_clean(project: &TempProject) {
     assert_eq!(project.status_short(), "");
 }
 
+fn tracked_markdown_snapshot(project: &TempProject) -> Vec<(String, Vec<u8>)> {
+    project
+        .git_ok(&["ls-files", "--", "*.md"])
+        .lines()
+        .map(|path| {
+            (
+                path.to_string(),
+                fs::read(project.vault.join(path)).unwrap(),
+            )
+        })
+        .collect()
+}
+
 fn added_id(output: &str) -> String {
     output.split_whitespace().last().unwrap().to_string()
 }
@@ -4263,6 +4343,15 @@ fn conflict_id_for_kind(output: &str, kind: &str) -> String {
             (columns.get(2).copied() == Some(kind)).then(|| columns[0].to_string())
         })
         .unwrap_or_else(|| panic!("missing conflict kind {kind:?} in output {output:?}"))
+}
+
+fn create_open_conflict_batch(project: &TempProject) -> String {
+    let output = project.rem_ok(&["conflict", "batch", "create", "--all-open"]);
+    output
+        .split_whitespace()
+        .find(|field| field.starts_with("batch-"))
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| panic!("missing batch id in output {output:?}"))
 }
 
 fn semantic_fact_id(index_path: &Path, memory_id: &str, object_value: &str) -> String {

@@ -156,9 +156,10 @@
   <div class="footer">semantic-memory-conflict-review · 2026-07-05</div>
 
   <section class="slide">
-    <div class="kicker">rem research deck</div>
+    <div class="kicker">historical research snapshot · not the active roadmap</div>
     <h1>Semantic Conflict Review</h1>
     <p class="lede">Git conflict는 파일 병합 문제다. Semantic conflict는 병합된 기억 중 무엇이 현재 사실인지, 과거 사실인지, 중복인지, 위험한지 판단하는 문제다.</p>
+    <p>현재 개발 우선순위는 <a href="../TODO.md">TODO.md</a>를 기준으로 한다.</p>
   </section>
 
   <section class="slide">
@@ -213,26 +214,26 @@
     <div class="kicker">taxonomy</div>
     <h2>Conflict를 먼저 쪼개야 한다</h2>
     <table>
-      <thead><tr><th>Type</th><th>Example</th><th>Default handling</th></tr></thead>
+      <thead><tr><th>Type</th><th>Example</th><th>Suggested option — human decides</th></tr></thead>
       <tbody>
-        <tr><td>Duplicate</td><td>동일 preference 반복</td><td>canonical 하나 선택, diagnostic 유지</td></tr>
+        <tr><td>Duplicate</td><td>동일 preference 반복</td><td>사람이 canonical 선택; 나머지는 원본을 보존해 archive</td></tr>
         <tr><td>Contradiction</td><td>likes coffee vs dislikes coffee</td><td>review 필요</td></tr>
         <tr><td>Supersession</td><td>SQLite에서 Postgres로 이동</td><td>old historical, new current</td></tr>
         <tr><td>Scope conflict</td><td>user Vim preference vs project Prettier rule</td><td>keep-both, scope retrieval</td></tr>
         <tr><td>Temporal conflict</td><td>next month trip after trip ended</td><td>valid_to 또는 historical</td></tr>
-        <tr><td>Policy conflict</td><td>secret, sensitive data</td><td>block/delete/review</td></tr>
+        <tr><td>Policy conflict</td><td>secret, sensitive data</td><td>quarantine/archive/review; conflict source hard-delete 금지</td></tr>
       </tbody>
     </table>
   </section>
 
   <section class="slide">
     <div class="kicker">design principle</div>
-    <h2>LLM은 후보를 만들고, 규칙이 현재값을 고른다</h2>
+    <h2>LLM은 추천하고, 규칙은 검증하며, 사람이 현재값을 고른다</h2>
     <p class="quote">Embedding similarity는 후보 탐색에는 유용하지만, contradiction과 duplicate를 안정적으로 구분하는 freshness oracle은 아니다.</p>
     <div class="grid three">
-      <div class="card"><h3>LLM에 맡길 것</h3><p>fact 후보 추출, conflict 설명, merge draft, semantic key 제안.</p></div>
-      <div class="card"><h3>규칙에 맡길 것</h3><p>timestamp, scope, source priority, explicit correction, validity window.</p></div>
-      <div class="card"><h3>사용자에게 맡길 것</h3><p>ambiguous entity, sensitive memory, long-term destructive rewrite.</p></div>
+      <div class="card"><h3>LLM에 맡길 것</h3><p>fact 후보 추출, conflict 설명, merge draft, semantic key와 해결안 추천.</p></div>
+      <div class="card"><h3>규칙에 맡길 것</h3><p>evidence hash, selector, timestamp, scope, validity window, batch completeness 검증.</p></div>
+      <div class="card"><h3>사용자에게 맡길 것</h3><p>모든 conflict item의 해결 선택과 완성된 digest의 최종 batch 승인.</p></div>
     </div>
   </section>
 
@@ -250,7 +251,7 @@
       </div>
       <div class="card">
         <span class="tag">C. SQLite fact ledger</span>
-        <p>deterministic, local, testable. cache이므로 accepted decision은 Markdown에 writeback 필요.</p>
+        <p>deterministic, local, testable. cache이므로 human-selected decision은 Markdown에 writeback 필요.</p>
       </div>
       <div class="card">
         <span class="tag">D. temporal graph</span>
@@ -264,17 +265,17 @@
     <h2>rem에는 hybrid ledger가 맞다</h2>
     <div class="flow">
       <div class="step"><strong>1. Parse</strong><span>Markdown memory files</span></div>
-      <div class="step"><strong>2. Extract</strong><span>candidate facts and keys</span></div>
-      <div class="step"><strong>3. Detect</strong><span>duplicate, contradiction, supersession</span></div>
-      <div class="step"><strong>4. Review</strong><span>evidence packet and proposal</span></div>
-      <div class="step"><strong>5. Writeback</strong><span>Markdown lifecycle metadata</span></div>
-      <div class="step"><strong>6. Commit</strong><span>transaction core + Git</span></div>
+      <div class="step"><strong>2. Detect</strong><span>duplicate, contradiction, supersession</span></div>
+      <div class="step"><strong>3. Recommend</strong><span>LLM evidence summary and proposal</span></div>
+      <div class="step"><strong>4. Human decide</strong><span>explicit choice for every item</span></div>
+      <div class="step"><strong>5. Seal + approve</strong><span>one exact reviewed digest</span></div>
+      <div class="step"><strong>6. Apply + commit</strong><span>one transaction, source preserved</span></div>
     </div>
   </section>
 
   <section class="slide">
     <div class="kicker">markdown writeback</div>
-    <h2>Accepted resolution은 Markdown에 남겨야 한다</h2>
+    <h2>Human-selected resolution은 Markdown에 남겨야 한다</h2>
     <div class="grid two">
       <div class="card">
         <h3>Existing fields</h3>
@@ -310,18 +311,19 @@ new: m042 "User stopped drinking coffee"
 sources:
   - memories/long/m001.md updated 2026-06-20 source=agent
   - memories/short/m042.md updated 2026-07-04 source=cli
-proposal: mark m001 superseded, promote m042 to current long-term memory</code></pre>
+proposal: mark m001 superseded, promote m042 to current long-term memory
+human decision: pending</code></pre>
     </div>
   </section>
 
   <section class="slide">
-    <div class="kicker">MVP path</div>
-    <h2>추천 순서</h2>
+    <div class="kicker">historical MVP proposal</div>
+    <h2>당시 제안 순서</h2>
     <div class="grid two">
       <div class="card good"><h3>1. Warn</h3><p><code>rem doctor --semantic</code>로 duplicate/obvious contradiction 후보만 표시.</p></div>
       <div class="card good"><h3>2. Queue</h3><p><code>rem conflicts list/show</code>로 review 대상과 evidence 확인.</p></div>
-      <div class="card warn"><h3>3. Resolve</h3><p><code>keep-new</code>, <code>keep-old</code>, <code>keep-both</code>, <code>merge</code>, <code>mark-historical</code>.</p></div>
-      <div class="card warn"><h3>4. Block optionally</h3><p>기본은 warn. <code>--semantic-review</code> 또는 policy에서만 commit block.</p></div>
+      <div class="card warn"><h3>3. Decide every item</h3><p>사람이 각 항목에서 <code>keep-new</code>, <code>keep-old</code>, <code>keep-both</code>, <code>merge</code>, <code>mark-historical</code> 중 하나를 선택.</p></div>
+      <div class="card warn"><h3>4. Batch review</h3><p>당시의 blanket-block 제안과 달리, 현재 active roadmap은 conflict를 비동기 queue에 모은다. LLM은 추천만 만들고 사람은 batch의 모든 항목을 하나씩 결정한 뒤 최종 적용을 한 번 승인한다.</p></div>
     </div>
   </section>
 
@@ -343,9 +345,9 @@ proposal: mark m001 superseded, promote m042 to current long-term memory</code><
     <h2>결론</h2>
     <p class="lede">MVP는 temporal graph가 아니라 "Markdown lifecycle + SQLite semantic diagnostics + human review"가 맞다.</p>
     <ul>
-      <li>Semantic conflict는 Git review 뒤에 오는 memory-aware review다.</li>
-      <li>LLM은 extraction/proposal에 쓰고, current-value resolution은 deterministic rule로 잠근다.</li>
-      <li>Accepted resolution은 반드시 Markdown에 남기고 transaction core로 commit한다.</li>
+      <li>Semantic conflict는 Git conflict 처리와 독립적으로 누적되는 asynchronous memory-aware review queue다.</li>
+      <li>LLM은 recommendation을 작성하고 deterministic rule은 검증하며, 사람은 모든 resolution을 선택한다.</li>
+      <li>Human-selected resolution은 반드시 Markdown에 남기고 transaction core로 commit한다.</li>
       <li>Graphiti/Zep식 temporal graph는 개념은 차용하되 인프라는 post-MVP로 둔다.</li>
     </ul>
   </section>

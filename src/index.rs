@@ -9,27 +9,7 @@ use std::{
 use color_eyre::eyre::{Result, WrapErr};
 use rusqlite::{Connection, params};
 
-use crate::{conflict, memory, search, semantic, vector, workspace::Workspace};
-
-pub fn rebuild(workspace: &Workspace) -> Result<RebuildReport> {
-    fs::create_dir_all(workspace.cache_dir())
-        .wrap_err_with(|| format!("failed to create {}", workspace.cache_dir().display()))?;
-    let index_path = workspace.index_path();
-    let temp_path = temp_index_path(workspace, "rebuild");
-    let report = rebuild_to_path(workspace, &temp_path)?;
-    fs::rename(&temp_path, &index_path).wrap_err_with(|| {
-        format!(
-            "failed to replace {} with {}",
-            index_path.display(),
-            temp_path.display()
-        )
-    })?;
-
-    Ok(RebuildReport {
-        index_path: index_path.display().to_string(),
-        ..report
-    })
-}
+use crate::{conflict, conflict_batch, memory, search, semantic, vector, workspace::Workspace};
 
 pub fn rebuild_to_path(workspace: &Workspace, index_path: &Path) -> Result<RebuildReport> {
     if let Some(parent) = index_path.parent() {
@@ -154,6 +134,12 @@ pub fn rebuild_to_path(workspace: &Workspace, index_path: &Path) -> Result<Rebui
     semantic::validate_no_duplicate_fact_ids(&conn)?;
     let mut conflicts = conflict::detect_current(&indexed_memories, &extractions)?;
     for diagnostic in conflict::apply_acceptances(workspace, &mut conflicts)? {
+        diagnostics += 1;
+        insert_diagnostic(&conn, diagnostic.path, "error", diagnostic.message)?;
+    }
+    for diagnostic in
+        conflict_batch::validate_ledger(workspace, &indexed_memories, &extractions, &conflicts)
+    {
         diagnostics += 1;
         insert_diagnostic(&conn, diagnostic.path, "error", diagnostic.message)?;
     }

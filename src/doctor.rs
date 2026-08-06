@@ -131,14 +131,17 @@ pub fn run(workspace: &Workspace, _storage: StorageMode) -> Result<Vec<DoctorFin
         }
         Ok(pending) => {
             for path in pending {
-                if path.file_name().is_some_and(|name| name == "active.lock") {
+                if path
+                    .file_name()
+                    .is_some_and(|name| name == "active.lock" || name == "recovery.lock")
+                {
                     findings.push(warn(format!(
-                        "transaction lock present: {}; confirm no rem process is running before removing a stale lock",
+                        "transaction lock present: {}; run `rem recover` for conservative stale-owner validation",
                         path.display()
                     )));
                 } else {
                     findings.push(warn(format!(
-                        "pending transaction journal: {}; run `rem commit` after recovery",
+                        "pending transaction journal: {}; run `rem recover` before any new mutation",
                         path.display()
                     )));
                 }

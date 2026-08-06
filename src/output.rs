@@ -146,11 +146,19 @@ fn single_line_cell(value: String) -> String {
 }
 
 pub fn key_value(key: impl fmt::Display, value: impl fmt::Display, tone: Tone) -> String {
-    format!("{}={}", paint(key, Tone::Key), paint(value, tone))
+    format!(
+        "{}={}",
+        paint(single_line_cell(key.to_string()), Tone::Key),
+        paint(single_line_cell(value.to_string()), tone)
+    )
 }
 
 pub fn colon_value(key: impl fmt::Display, value: impl fmt::Display, tone: Tone) -> String {
-    format!("{}: {}", paint(key, Tone::Key), paint(value, tone))
+    format!(
+        "{}: {}",
+        paint(single_line_cell(key.to_string()), Tone::Key),
+        paint(single_line_cell(value.to_string()), tone)
+    )
 }
 
 pub fn action(verb: impl fmt::Display, detail: impl fmt::Display, tone: Tone) -> String {
@@ -420,6 +428,14 @@ mod tests {
         assert_eq!(
             single_line_cell("User\tName\nnext\r\u{1b}escape".to_string()),
             "User Name next  escape"
+        );
+        assert_eq!(
+            colon_value("title\u{1b}[2J", "fake\nprompt\tvalue", Tone::Value),
+            "title [2J: fake prompt value"
+        );
+        assert_eq!(
+            key_value("risk\rlevel", "critical\u{1b}[0m", Tone::Value),
+            "risk level=critical [0m"
         );
     }
 }

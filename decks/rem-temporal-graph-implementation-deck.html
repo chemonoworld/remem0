@@ -258,6 +258,7 @@
         <div class="kicker">diff deck · 2026-07-09 KST</div>
         <h1>rem Temporal Graph Semantic Cache 구현 정리</h1>
         <p class="lead">Markdown과 Git transaction boundary는 그대로 두고, SQLite cache 안에 temporal graph 모양의 entity / episode / fact / ontology layer를 파생 데이터로 추가했다.</p>
+        <p class="lead">이 문서는 당시 diff snapshot이며 active roadmap이 아니다. 현재 우선순위는 <a href="../TODO.md">TODO.md</a>를 따른다.</p>
       </div>
     </section>
 
@@ -437,11 +438,11 @@ rem facts --source</div>
 
     <section>
       <div class="content">
-        <div class="kicker">risks and follow-ups</div>
-        <h2>아직 의도적으로 남긴 것</h2>
+        <div class="kicker">historical diff exclusions</div>
+        <h2>당시 patch에서 제외한 것</h2>
         <div class="grid cols-2">
           <div class="panel">
-            <h3>Not implemented</h3>
+            <h3>Not implemented in this diff</h3>
             <ul class="clean">
               <li>LLM 기반 자동 fact extraction.</li>
               <li>semantic conflict review UI.</li>

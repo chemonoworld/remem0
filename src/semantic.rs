@@ -6,6 +6,7 @@ use std::{
 
 use color_eyre::eyre::{Result, eyre};
 use rusqlite::{Connection, OptionalExtension, params};
+use sha2::{Digest, Sha256};
 
 use crate::memory;
 
@@ -1192,6 +1193,15 @@ pub(crate) fn stable_id(prefix: &str, value: &str) -> String {
     format!("{prefix}-{}", stable_hash(value))
 }
 
+pub(crate) fn strong_id(prefix: &str, value: &str) -> String {
+    let digest = Sha256::digest(value.as_bytes());
+    let mut hex = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        write!(&mut hex, "{byte:02x}").expect("writing to a String cannot fail");
+    }
+    format!("{prefix}-sha256-{hex}")
+}
+
 fn stable_hash(value: &str) -> String {
     let mut hash = FNV_OFFSET;
     for byte in value.as_bytes() {
@@ -1338,6 +1348,16 @@ mod tests {
     use crate::memory::{
         Memory, MemoryKind, MemoryMetadata, MemoryScope, MemoryStatus, MemoryType,
     };
+
+    #[test]
+    fn strong_ids_use_full_sha256_with_a_versioned_label() {
+        assert_eq!(
+            strong_id("evidence", "abc"),
+            "evidence-sha256-ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert_ne!(strong_id("evidence", "abc"), strong_id("evidence", "abcd"));
+        assert_ne!(strong_id("evidence", "abc"), strong_id("body", "abc"));
+    }
 
     fn test_memory(id: &str, body: &str) -> Memory {
         Memory {

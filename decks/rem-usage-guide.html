@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="description" content="rem 0.1.0 전체 사용법 가이드">
+  <meta name="description" content="rem 0.4.0 전체 사용법 가이드">
   <title>rem 사용법 전체 가이드</title>
   <style>
     :root {
@@ -472,6 +472,7 @@
       <a href="#transactions">Git transaction</a>
       <a href="#search">검색</a>
       <a href="#facts">Temporal facts</a>
+      <a href="#conflicts">Conflict batch</a>
       <a href="#maintenance">유지보수</a>
       <a href="#automation">자동화</a>
       <a href="#reference">전체 레퍼런스</a>
@@ -480,7 +481,7 @@
 
     <main>
       <section class="cover" id="start">
-        <p class="eyebrow">rem 0.1.0 · 2026-07-10 KST</p>
+        <p class="eyebrow">rem 0.4.0 · 2026-08-06 KST</p>
         <h1>rem 사용법 전체 가이드</h1>
         <p class="lead">사람과 로컬 에이전트를 위한 Markdown memory CLI. Markdown은 원본이고, Git commit은 변경의 transaction boundary이며, SQLite는 재생성 가능한 검색·semantic cache입니다.</p>
         <div class="grid three">
@@ -566,13 +567,15 @@ rem doctor</code></pre>
   policies/
   inbox/
   archive/
+  conflicts/batches/
+  conflicts/history/
   .rem/cache/
   .rem/tx/</div>
             <p class="muted"><code>.rem/cache/</code>와 <code>.rem/tx/</code>는 자동으로 <code>.gitignore</code>에 들어가며 commit에서 제외됩니다.</p>
           </article>
         </div>
         <div class="callout warning">
-          <strong>이미 dirty한 vault:</strong> 초기화 전에 변경이 있으면 interactive terminal에서 include / restore / abort를 고릅니다. script에서는 <code>--accept-external</code> 또는 <code>--restore-external</code> 중 하나를 명시해야 합니다.
+          <strong>이미 dirty한 vault:</strong> 초기화 전에 변경이 있으면 interactive terminal에서 include / restore / abort를 고릅니다. script에서는 <code>--accept-external</code> 또는 <code>--restore-external</code> 중 하나를 명시해야 합니다. 후자를 쓰려면 실제 absolute vault root에 정확히 묶인 <code>--approve-restore-external init:&lt;EXACT_VAULT_ROOT&gt;</code>도 함께 전달해야 합니다. 다른 command나 target의 token은 재사용할 수 없습니다.
         </div>
         <h3 style="margin-top: 32px;">여러 vault profile</h3>
         <pre><code>rem profile add work ~/work-vault --storage git
@@ -664,9 +667,15 @@ rem edit &lt;ID&gt;</code></pre>
             <pre><code># 기본: archive/로 이동
 rem delete &lt;ID&gt;
 
-# 파일을 제거
-rem delete &lt;ID&gt; --hard</code></pre>
-            <p>기본 delete는 status를 <code>archived</code>로 바꾸고 archive directory로 이동합니다. <code>--hard</code>는 Git history 외의 현재 파일을 제거합니다.</p>
+# exact ID에 한정해 파일을 제거
+rem delete &lt;EXACT_ID&gt; --hard \
+  --approve-hard-delete &lt;EXACT_ID&gt;
+
+# critical memory는 두 approval이 모두 필요
+rem delete &lt;EXACT_ID&gt; --hard \
+  --approve-hard-delete &lt;EXACT_ID&gt; \
+  --approve-critical delete:&lt;EXACT_ID&gt;</code></pre>
+            <p>기본 delete는 status를 <code>archived</code>로 바꾸고 archive directory로 이동합니다. <code>--hard</code> approval은 prefix가 아니라 resolved exact ID와 같아야 합니다. Conflict ledger가 참조하는 source는 원본 보존을 위해 hard-delete할 수 없으며 archive만 가능합니다.</p>
           </article>
           <article class="panel">
             <h3>Short → long 승격</h3>
@@ -675,8 +684,8 @@ rem promote &lt;short-ID&gt; "수정한 장기 메모리 본문"</code></pre>
             <p>short memory는 유지하고, 새 long memory를 만들며 새 파일의 <code>promoted_from</code> metadata에 원본 ID를 기록합니다.</p>
           </article>
         </div>
-        <div class="callout">
-          <strong>모든 mutation 공통 옵션:</strong> <code>--accept-external</code>, <code>--restore-external</code>, <code>--non-interactive</code>. 대상은 <code>init</code>, <code>add</code>, <code>edit</code>, <code>update</code>, <code>delete</code>, <code>promote</code>입니다.
+        <div class="callout warning">
+          <strong>Mutation approval은 exact target 전용:</strong> <code>--accept-external</code>, <code>--restore-external</code>, <code>--non-interactive</code>가 공통 policy option입니다. 명시적 <code>--restore-external</code>은 항상 <code>--approve-restore-external &lt;command&gt;:&lt;EXACT_TARGET&gt;</code>을 함께 요구합니다. 기존 <code>critical</code> memory를 직접 바꾸는 <code>edit</code>, <code>update</code>, <code>append</code>, <code>supersede</code>, <code>delete</code>, <code>promote</code>는 <code>--approve-critical &lt;command&gt;:&lt;EXACT_MEMORY_ID&gt;</code>도 요구합니다. CLI가 출력한 command/target-bound token을 그대로 확인하고 다른 작업에 재사용하지 마세요.
         </div>
       </section>
 
@@ -710,8 +719,10 @@ rem commit --non-interactive \
 
 # 외부 변경을 버리고 진행
 rem commit --non-interactive \
-  --restore-external</code></pre>
-            <p><code>--accept-external</code>과 <code>--restore-external</code>은 서로 배타적입니다. policy를 지정하지 않은 non-interactive 실행은 실패합니다.</p>
+  --restore-external \
+  --approve-restore-external \
+  commit:/absolute/path/to/vault</code></pre>
+            <p><code>--accept-external</code>과 <code>--restore-external</code>은 서로 배타적입니다. policy를 지정하지 않은 non-interactive 실행은 실패합니다. Restore token의 path는 active profile의 실제 absolute root와 byte-for-byte 같아야 합니다.</p>
           </article>
         </div>
         <h3 style="margin-top: 32px;">Interactive external-change review</h3>
@@ -722,11 +733,11 @@ rem commit --non-interactive \
           </article>
           <article class="panel">
             <h4>상세 review</h4>
-            <p><code>rem commit --review</code>는 <code>commit-all</code>, <code>pick</code>, <code>diff</code>, <code>restore-all</code>, <code>abort</code>를 제공합니다. <code>pick</code>에서는 file마다 <code>include</code>, <code>restore</code>, <code>diff</code>, <code>abort</code>를 고릅니다.</p>
+            <p><code>rem commit --review</code>는 <code>commit-all</code>, <code>pick</code>, <code>diff</code>, <code>restore-all</code>, <code>abort</code>를 제공합니다. <code>pick</code>에서는 file마다 <code>include</code>, <code>restore</code>, <code>diff</code>, <code>abort</code>를 고릅니다. 이 실제 terminal 선택은 <code>--restore-external</code> flag와 별개지만, externally changed critical memory는 여전히 ID별 <code>--approve-critical commit:&lt;EXACT_MEMORY_ID&gt;</code>을 모두 요구합니다.</p>
           </article>
         </div>
         <div class="callout danger">
-          <strong>Git merge conflict는 별도:</strong> Git status가 unmerged이면 <code>--accept-external</code>이나 review로 진행할 수 없습니다. 먼저 <code>git status</code>와 editor/Git tooling으로 conflict marker를 해결하고 <code>git add</code> 또는 <code>git merge --continue</code>를 끝낸 후 <code>rem commit --review</code>을 다시 실행하세요. Semantic conflict review는 아직 TODO이며 Git conflict review와 의도적으로 분리되어 있습니다.
+          <strong>Git merge conflict는 별도:</strong> Git status가 unmerged이면 <code>--accept-external</code>이나 review로 진행할 수 없습니다. 먼저 <code>git status</code>와 editor/Git tooling으로 conflict marker를 해결하고 <code>git add</code> 또는 <code>git merge --continue</code>를 끝낸 후 <code>rem commit --review</code>을 다시 실행하세요. Semantic conflict는 ordinary commit을 차단하지 않는 별도 derived queue입니다. <code>rem conflict list/show</code>로 evidence를 보고, <code>batch create/recommend/review/plan/apply</code> 순서로 모든 항목을 사람이 결정한 뒤 exact digest 한 번으로 적용합니다. <code>accept</code>와 <code>resolve</code>는 source를 즉시 바꾸지 않고 한 항목의 human decision만 stage하는 compatibility wrapper입니다.
         </div>
       </section>
 
@@ -811,11 +822,50 @@ rem facts --entity User --source</code></pre>
         </div>
       </section>
 
-      <section id="maintenance">
-        <p class="eyebrow">08 · health and recovery</p>
-        <h2>Index rebuild와 doctor</h2>
-        <p class="section-lead">SQLite는 local cache이므로 필요할 때 재생성할 수 있습니다. <code>rebuild</code>는 Git commit을 만들지 않고 index만 temporary file에서 atomic replace합니다.</p>
+      <section id="conflicts">
+        <p class="eyebrow">08 · asynchronous semantic review</p>
+        <h2>LLM은 추천하고, 모든 item은 사람이 결정한다</h2>
+        <p class="section-lead">Semantic conflict는 ordinary write/commit을 막지 않는 derived queue입니다. 한 batch가 open evidence를 freeze하고, LLM recommendation은 advisory data로만 들어갑니다. 실제 terminal에서 사람이 모든 item의 resolution을 하나씩 고른 뒤, 완성된 plan의 exact digest를 한 번 승인해야 source가 바뀝니다.</p>
         <div class="grid two">
+          <article class="panel">
+            <h3>Queue → recommend → human review</h3>
+            <pre><code>rem conflict list
+rem conflict show &lt;CONFLICT_ID&gt;
+rem conflict batch create --all-open
+
+# regular TOML file은 active vault 밖에 둔다
+rem conflict batch recommend &lt;BATCH_ID&gt; \
+  --file /tmp/recommendations.toml
+
+# 실제 사람이 real terminal에서 모든 item을 결정
+rem conflict batch review &lt;BATCH_ID&gt; \
+  --reviewer &lt;HUMAN_IDENTITY&gt;</code></pre>
+            <p>Blank input, piped input, blanket acceptance, automation, <code>defer</code>가 남은 item은 batch를 ready로 만들지 못합니다. Agent는 pseudo-TTY를 만들거나 reviewer를 대행하면 안 됩니다. TTY check는 interaction guard일 뿐 human authentication이 아니며, <code>--reviewer</code>와 <code>--approver</code> 값도 identity label입니다.</p>
+          </article>
+          <article class="panel">
+            <h3>Plan → one exact approval → apply</h3>
+            <pre><code>rem conflict batch status &lt;BATCH_ID&gt;
+rem conflict batch plan &lt;BATCH_ID&gt;
+
+rem conflict batch apply &lt;BATCH_ID&gt; \
+  --approve &lt;EXACT_REVIEW_DIGEST&gt; \
+  --approver &lt;HUMAN_IDENTITY&gt;
+
+rem conflict history
+rem conflict history &lt;CONFLICT_ID&gt;</code></pre>
+            <p>Evidence나 human decision이 바뀌면 digest도 바뀌므로 새 approval이 필요합니다. 선택을 고치려면 <code>batch review &lt;BATCH_ID&gt; --revisit &lt;CONFLICT_ID&gt;</code>를 실행한 뒤 status와 plan을 다시 확인합니다.</p>
+          </article>
+        </div>
+        <div class="callout warning">
+          <strong>원본은 삭제하지 않습니다:</strong> duplicate loser는 archive되고 temporal loser는 historical fact가 됩니다. Frozen source ID/body/provenance/claim과 append-only decision history는 계속 addressable하며, ledger가 참조하는 memory는 <code>delete --hard</code> 대상이 될 수 없습니다. Conflict digest는 hard delete, critical mutation, external restore approval을 대신하지 않습니다.
+        </div>
+      </section>
+
+      <section id="maintenance">
+        <p class="eyebrow">09 · health and recovery</p>
+        <h2>Index rebuild, doctor, transaction recovery</h2>
+        <p class="section-lead">SQLite는 local cache이므로 필요할 때 재생성할 수 있습니다. <code>rebuild</code>는 Git commit을 만들지 않고 index만 temporary file에서 atomic replace합니다.</p>
+        <div class="grid three">
           <article class="panel">
             <h3>Cache refresh</h3>
             <pre><code>rem rebuild
@@ -828,14 +878,21 @@ rem facts --entity User</code></pre>
             <pre><code>rem doctor</code></pre>
             <p>vault directory, default policy 파일, index/diagnostics, semantic cache schema, Git remote, ignore rules, pending transaction journal을 <code>ok</code> / <code>warn</code> 형태로 출력합니다.</p>
           </article>
+          <article class="panel">
+            <h3>Interrupted transaction</h3>
+            <pre><code>rem recover
+rem doctor
+git -C &lt;vault&gt; status --short</code></pre>
+            <p><code>recover</code>는 exact transaction owner, journal phase, original HEAD, commit trailer와 parent를 검증한 뒤에만 rollback 또는 completion을 수행합니다.</p>
+          </article>
         </div>
         <div class="callout warning">
-          <strong>남은 transaction journal:</strong> crash 등으로 <code>&lt;vault&gt;/.rem/tx/&lt;txid&gt;</code>가 남으면 <code>doctor</code>가 warning을 냅니다. vault를 확인·복구한 뒤 <code>rem commit</code>을 다시 실행하세요. cache와 tx directory는 Git에 commit하지 않습니다.
+          <strong>남은 lock/journal:</strong> crash 등으로 <code>&lt;vault&gt;/.rem/tx/</code>에 transaction state가 남으면 <code>rem recover</code>를 실행하세요. lock이나 journal을 직접 삭제하거나 Git reset으로 우회하지 마세요. Recovery가 성공한 뒤 <code>rem doctor</code>와 Git status를 확인합니다. Cache와 tx directory는 Git에 commit하지 않습니다.
         </div>
       </section>
 
       <section id="automation">
-        <p class="eyebrow">09 · scripting</p>
+        <p class="eyebrow">10 · scripting</p>
         <h2>Agent와 CI에서 안전하게 실행하기</h2>
         <p class="section-lead">script는 prompt에 의존하면 안 됩니다. global config를 격리하고 external-change policy를 명시하세요.</p>
         <pre><code>export REM_HOME=/tmp/rem-agent-home
@@ -870,7 +927,8 @@ rem commit --non-interactive --accept-external -m "sync agent memory"</code></pr
             <h3>자동화에서 피할 것</h3>
             <ul class="checklist">
               <li><code>--non-interactive</code>와 policy flag 없이 dirty vault를 mutation하지 않습니다.</li>
-              <li><code>--restore-external</code>은 manual/untracked 변경을 버릴 수 있으므로 자동 기본값으로 두지 않습니다.</li>
+              <li><code>--restore-external</code>은 manual/untracked 변경을 버릴 수 있으므로 자동 기본값으로 두지 않고, 사용할 때는 exact command/target restore approval을 함께 요구합니다.</li>
+              <li>Agent가 <code>conflict batch review</code>나 final digest approval을 대행하거나 pseudo-TTY로 human gate를 흉내 내지 않습니다.</li>
               <li>Git unmerged conflict를 rem command로 억지로 해결하려 하지 않습니다.</li>
               <li>BM25/vector cache가 오래되었거나 누락되면 먼저 <code>rem rebuild</code>를 실행합니다.</li>
             </ul>
@@ -879,7 +937,7 @@ rem commit --non-interactive --accept-external -m "sync agent memory"</code></pr
       </section>
 
       <section id="reference">
-        <p class="eyebrow">10 · complete command reference</p>
+        <p class="eyebrow">11 · complete command reference</p>
         <h2>전체 CLI 명령과 옵션</h2>
         <p class="section-lead">아래는 <code>rem --help</code>와 모든 subcommand help를 기준으로 정리한 전체 surface입니다. 전역 option은 <code>-h, --help</code>와 <code>-V, --version</code>입니다.</p>
 
@@ -913,9 +971,32 @@ rem commit --non-interactive --accept-external -m "sync agent memory"</code></pr
                 <tr><td><code>rem list</code></td><td><code>--short|--long|--type</code>; <code>--scope</code>; <code>--kind</code>; <code>--tag</code>; <code>--all</code></td><td>filter된 TSV memory 목록입니다.</td></tr>
                 <tr><td><code>rem show</code></td><td><code>&lt;id-or-unique-prefix&gt;</code></td><td>memory Markdown frontmatter와 body를 출력합니다.</td></tr>
                 <tr><td><code>rem edit</code></td><td><code>&lt;id&gt;</code> + mutation options</td><td>외부 editor로 열고 성공 종료 시 reindex/commit합니다.</td></tr>
-                <tr><td><code>rem update</code></td><td><code>&lt;id&gt; [TEXT...]</code>; <code>--append</code> + mutation options</td><td>본문을 replace하거나 append합니다.</td></tr>
-                <tr><td><code>rem delete</code></td><td><code>&lt;id&gt;</code>; <code>--hard</code> + mutation options</td><td>기본 archive, <code>--hard</code>는 파일 삭제입니다.</td></tr>
+                <tr><td><code>rem update</code></td><td><code>&lt;id&gt; [TEXT...]</code> + mutation options</td><td>본문을 replace합니다.</td></tr>
+                <tr><td><code>rem append</code></td><td><code>&lt;id&gt; [TEXT...]</code> + mutation options</td><td>기존 본문에 follow-up을 추가합니다.</td></tr>
+                <tr><td><code>rem review</code></td><td><code>[TEXT...]</code>; <code>--id &lt;id&gt;</code>; <code>--scope</code>; <code>--non-interactive</code></td><td>제안된 memory action을 쓰기 없이 review합니다.</td></tr>
+                <tr><td><code>rem supersede</code></td><td><code>&lt;id&gt; [TEXT...]</code>; memory metadata overrides + mutation options</td><td>replacement memory를 만들고 기존 active memory를 superseded로 표시합니다.</td></tr>
+                <tr><td><code>rem delete</code></td><td><code>&lt;id&gt;</code>; <code>--hard --approve-hard-delete &lt;exact-id&gt;</code> + mutation options</td><td>기본은 archive입니다. Hard delete는 exact approval이 필요하고 ledger-protected source에는 금지됩니다. Critical target은 <code>--approve-critical delete:&lt;exact-id&gt;</code>도 필요합니다.</td></tr>
                 <tr><td><code>rem promote</code></td><td><code>&lt;short-id&gt; [TEXT...]</code> + mutation options</td><td>새 long memory를 만들고 <code>promoted_from</code>을 기록합니다.</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="reference-group">
+          <h3>Semantic conflict queue and batch</h3>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>명령</th><th>사용법 / 옵션</th><th>설명</th></tr></thead>
+              <tbody>
+                <tr><td><code>rem conflict list</code></td><td><code>--kind</code>; <code>--scope</code>; <code>--all</code></td><td>현재 semantic conflict queue를 조회합니다. <code>rem conflicts</code>는 alias입니다.</td></tr>
+                <tr><td><code>rem conflict show</code></td><td><code>&lt;id-or-prefix&gt;</code></td><td>한 conflict의 exact evidence를 출력합니다.</td></tr>
+                <tr><td><code>rem conflict batch create</code></td><td><code>--all-open</code></td><td>현재 open/reopened conflict 전체를 evidence-bound draft batch로 freeze합니다.</td></tr>
+                <tr><td><code>rem conflict batch recommend</code></td><td><code>&lt;batch-id&gt; --file &lt;toml&gt;</code></td><td>Strict TOML advisory recommendation을 import합니다. Human decision이나 approval은 만들지 않습니다.</td></tr>
+                <tr><td><code>rem conflict batch review</code></td><td><code>&lt;batch-id&gt;</code>; <code>--reviewer &lt;identity&gt;</code>; repeated <code>--revisit &lt;id-or-prefix&gt;</code></td><td>Real terminal에서 사람이 모든 item의 resolution을 직접 기록합니다.</td></tr>
+                <tr><td><code>rem conflict batch status|plan</code></td><td><code>&lt;batch-id&gt;</code></td><td>Ready/stale 상태를 확인하고 fully reviewed plan의 exact digest를 출력합니다.</td></tr>
+                <tr><td><code>rem conflict batch apply</code></td><td><code>&lt;batch-id&gt; --approve &lt;review-digest&gt; [--approver &lt;identity&gt;]</code></td><td>Exact digest 1회 승인 후 전체 batch를 한 transaction과 Git commit으로 적용합니다.</td></tr>
+                <tr><td><code>rem conflict history</code></td><td><code>[conflict-id]</code></td><td>SQLite와 독립된 append-only conflict decision ledger를 읽습니다.</td></tr>
+                <tr><td><code>rem conflict accept|resolve</code></td><td>Interactive one-item compatibility wrapper</td><td>Human decision만 stage하며 source는 batch apply 전까지 바꾸지 않습니다.</td></tr>
               </tbody>
             </table>
           </div>
@@ -927,9 +1008,10 @@ rem commit --non-interactive --accept-external -m "sync agent memory"</code></pr
             <table>
               <thead><tr><th>명령</th><th>사용법 / 옵션</th><th>설명</th></tr></thead>
               <tbody>
-                <tr><td><code>rem commit</code></td><td><code>-m, --message &lt;text&gt;</code>; <code>--accept-external</code>; <code>--restore-external</code>; <code>--review</code>; <code>--dry-run</code>; <code>--non-interactive</code></td><td>pending Markdown 변경을 validate, reindex, Git commit합니다.</td></tr>
+                <tr><td><code>rem commit</code></td><td><code>-m, --message &lt;text&gt;</code>; <code>--accept-external</code>; <code>--restore-external --approve-restore-external commit:&lt;exact-vault-root&gt;</code>; repeated <code>--approve-critical commit:&lt;exact-id&gt;</code>; <code>--review</code>; <code>--dry-run</code>; <code>--non-interactive</code></td><td>Pending Markdown을 validate/reindex/commit합니다. Externally changed critical source마다 exact approval이 필요합니다.</td></tr>
                 <tr><td><code>rem search</code></td><td><code>[QUERY...]</code>; <code>--grep</code>; <code>--bm25</code>; <code>--vector</code>; <code>--all</code>; <code>--mode auto|grep|bm25|vector|all</code></td><td>active memory 검색입니다.</td></tr>
                 <tr><td><code>rem facts</code></td><td><code>--entity &lt;name&gt;</code>; <code>--relation &lt;relation&gt;</code>; <code>--at &lt;time&gt;</code>; <code>--all</code>; <code>--source</code></td><td>derived semantic facts TSV를 query합니다. <code>--at</code>과 <code>--all</code>은 배타적입니다.</td></tr>
+                <tr><td><code>rem recover</code></td><td>옵션 없음</td><td>Interrupted transaction을 검증하고 exact pre-commit rollback 또는 exact commit completion만 수행합니다.</td></tr>
                 <tr><td><code>rem rebuild</code></td><td>옵션 없음</td><td>SQLite search/semantic cache만 재생성합니다. Git commit 없음.</td></tr>
                 <tr><td><code>rem doctor</code></td><td>옵션 없음</td><td>config, vault, policy, cache, Git, journal 상태를 검사합니다.</td></tr>
               </tbody>
@@ -937,13 +1019,13 @@ rem commit --non-interactive --accept-external -m "sync agent memory"</code></pr
           </div>
         </div>
 
-        <div class="callout">
-          <strong>Mutation option summary:</strong> <code>--accept-external</code>은 기존 vault 변경을 현재 commit에 포함하고, <code>--restore-external</code>은 그 변경을 복원/폐기하며, <code>--non-interactive</code>는 prompt를 막습니다. 두 policy flag는 함께 쓸 수 없습니다. <code>rem commit --review</code>은 두 policy flag 및 <code>--non-interactive</code>와 함께 쓸 수 없습니다.
+        <div class="callout warning">
+          <strong>Mutation option summary:</strong> <code>--accept-external</code>은 기존 vault 변경을 현재 commit에 포함합니다. <code>--restore-external</code>은 변경을 폐기하므로 exact <code>--approve-restore-external &lt;command&gt;:&lt;target&gt;</code>과 함께만 유효합니다. Direct critical mutation은 exact <code>--approve-critical &lt;command&gt;:&lt;memory-id&gt;</code>을 요구하고, critical hard delete는 hard-delete approval까지 둘 다 요구합니다. <code>rem commit</code>은 externally changed/deleted/untagged critical source 전부에 repeated <code>--approve-critical commit:&lt;memory-id&gt;</code>을 요구합니다. Approval은 다른 command/target에 재사용할 수 없습니다.
         </div>
       </section>
 
       <section id="troubleshooting">
-        <p class="eyebrow">11 · recovery guide</p>
+        <p class="eyebrow">12 · recovery guide</p>
         <h2>자주 마주치는 오류와 대응</h2>
         <div class="table-wrap">
           <table>
@@ -952,17 +1034,18 @@ rem commit --non-interactive --accept-external -m "sync agent memory"</code></pr
               <tr><td><code>rem: command not found</code></td><td>Cargo user bin directory가 PATH에 없음</td><td><code>export PATH="$HOME/.cargo/bin:$PATH"</code>를 shell profile에 추가하고 새 terminal을 엽니다.</td></tr>
               <tr><td>vault root is not a Git repository / must be the Git repository root</td><td>root가 Git repository가 아니거나 subdirectory임</td><td><code>git -C &lt;root&gt; rev-parse --show-toplevel</code>이 root와 같은지 확인합니다.</td></tr>
               <tr><td>remote origin must point to GitHub or GitLab</td><td><code>origin</code> 없음 또는 지원되지 않는 host</td><td><code>git -C &lt;root&gt; remote add origin git@github.com:you/vault.git</code>처럼 설정합니다.</td></tr>
-              <tr><td>external vault changes detected</td><td>기존 manual / Obsidian / agent 변경이 있음</td><td>interactive면 선택하고, script면 <code>--accept-external</code> 또는 <code>--restore-external</code>을 명시합니다.</td></tr>
+              <tr><td>external vault changes detected</td><td>기존 manual / Obsidian / agent 변경이 있음</td><td>Interactive review에서 선택하거나, script에서는 <code>--accept-external</code>을 씁니다. 폐기하려면 <code>--restore-external</code>과 CLI가 요구하는 exact command/target <code>--approve-restore-external</code>을 함께 전달합니다.</td></tr>
               <tr><td>unmerged Git conflict detected</td><td>Git merge/rebase conflict가 아직 해소되지 않음</td><td>Git/editor로 conflict marker를 해결하고 Git conflict를 끝낸 뒤 <code>rem commit --review</code>를 다시 실행합니다.</td></tr>
               <tr><td>reindex produced diagnostics</td><td>malformed frontmatter, duplicate ID, invalid semantic fact, symlinked memory 등</td><td>오류가 가리킨 Markdown을 고친 뒤 다시 실행합니다. transaction mutation은 rollback됩니다.</td></tr>
               <tr><td>BM25/vector/facts index does not exist</td><td>SQLite cache가 없음 또는 오래됨</td><td><code>rem rebuild</code>를 실행합니다.</td></tr>
               <tr><td>semantic cache schema missing</td><td>이전 index 또는 cache 손상</td><td><code>rem rebuild</code>로 local cache를 재생성합니다.</td></tr>
-              <tr><td>pending transaction journal</td><td>이전 process가 crash 또는 강제 종료</td><td><code>rem doctor</code> 결과를 확인하고 vault recovery 후 <code>rem commit</code>을 재시도합니다.</td></tr>
+              <tr><td>pending transaction journal / transaction lock present</td><td>이전 process가 crash 또는 강제 종료</td><td><code>rem recover</code>를 실행합니다. Lock/journal을 직접 지우거나 Git reset으로 우회하지 않습니다.</td></tr>
+              <tr><td>conflict batch is stale / not ready</td><td>Evidence가 바뀌었거나 사람이 결정하지 않은 item이 있음</td><td>새 batch를 만들거나 real terminal에서 남은 item을 review한 뒤 status → plan → 새 exact digest approval 순서로 진행합니다.</td></tr>
             </tbody>
           </table>
         </div>
         <div class="callout">
-          <strong>최소 진단 순서:</strong> <code>rem profile show</code> → <code>rem doctor</code> → <code>git -C &lt;vault&gt; status --short</code> → 필요 시 <code>rem rebuild</code> → <code>rem commit --dry-run</code>.
+          <strong>최소 진단 순서:</strong> <code>rem profile show</code> → <code>rem doctor</code> → pending transaction이면 <code>rem recover</code> → <code>git -C &lt;vault&gt; status --short</code> → 필요 시 <code>rem rebuild</code> → <code>rem commit --dry-run</code>.
         </div>
       </section>
 

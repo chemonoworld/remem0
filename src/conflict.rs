@@ -10,7 +10,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::{
     frontmatter::{self, FieldValue},
-    memory::{self, Memory, MemoryScope, MemoryStatus},
+    memory::{self, Memory, MemoryKind, MemoryScope, MemoryStatus, MemoryType},
     semantic::{self, SemanticExtraction, SemanticFact},
     workspace::{self, Workspace},
 };
@@ -28,8 +28,12 @@ impl ConflictKind {
             Self::ExclusiveCurrent => "exclusive-current-conflict",
         }
     }
+}
 
-    fn from_label(value: &str) -> Result<Self> {
+impl FromStr for ConflictKind {
+    type Err = color_eyre::Report;
+
+    fn from_str(value: &str) -> Result<Self> {
         match value {
             "exact-active-duplicate" => Ok(Self::ExactActiveDuplicate),
             "exclusive-current-conflict" => Ok(Self::ExclusiveCurrent),
@@ -108,6 +112,12 @@ pub struct ConflictMember {
     pub memory_id: String,
     pub memory_path: String,
     pub memory_title: String,
+    pub memory_type: MemoryType,
+    pub memory_kind: MemoryKind,
+    pub tags: Vec<String>,
+    pub body_hash: String,
+    pub source: Option<String>,
+    pub source_id: Option<String>,
     pub excerpt: String,
     pub fact: Option<ConflictFact>,
 }
@@ -165,34 +175,93 @@ fn open_conflict(mut conflict: Conflict) -> Conflict {
 }
 
 fn evidence_hash(conflict: &Conflict) -> String {
-    let mut evidence = format!(
-        "{}\n{}\n{}\n{}\n{}",
-        conflict.id,
-        conflict.kind,
-        conflict.scope,
-        conflict.subject_id.as_deref().unwrap_or(""),
-        conflict.relation.as_deref().unwrap_or("")
+    let mut evidence = String::new();
+    push_evidence_value(&mut evidence, "schema", "conflict-evidence-v2");
+    push_evidence_value(&mut evidence, "conflict-id", &conflict.id);
+    push_evidence_value(&mut evidence, "kind", conflict.kind.label());
+    push_evidence_value(&mut evidence, "scope", &conflict.scope.to_string());
+    push_optional_evidence_value(&mut evidence, "subject-id", conflict.subject_id.as_deref());
+    push_optional_evidence_value(&mut evidence, "relation", conflict.relation.as_deref());
+    push_evidence_value(
+        &mut evidence,
+        "member-count",
+        &conflict.members.len().to_string(),
     );
-    for member in &conflict.members {
-        evidence.push_str(&format!("\nmemory:{}", member.memory_id));
+    for (ordinal, member) in conflict.members.iter().enumerate() {
+        push_evidence_value(&mut evidence, "member-ordinal", &ordinal.to_string());
+        push_evidence_value(&mut evidence, "memory-id", &member.memory_id);
+        push_evidence_value(
+            &mut evidence,
+            "memory-type",
+            &member.memory_type.to_string(),
+        );
+        push_evidence_value(
+            &mut evidence,
+            "memory-kind",
+            &member.memory_kind.to_string(),
+        );
+        push_evidence_values(&mut evidence, "memory-tags", &member.tags);
+        push_evidence_value(&mut evidence, "memory-body-hash", &member.body_hash);
+        push_evidence_value(&mut evidence, "memory-title", &member.memory_title);
+        push_optional_evidence_value(&mut evidence, "memory-source", member.source.as_deref());
+        push_optional_evidence_value(
+            &mut evidence,
+            "memory-source-id",
+            member.source_id.as_deref(),
+        );
+        push_evidence_value(
+            &mut evidence,
+            "has-fact",
+            if member.fact.is_some() { "1" } else { "0" },
+        );
         if let Some(fact) = &member.fact {
-            evidence.push_str(&format!(
-                "\nfact:{}\nobject-id:{}\nobject:{}\nfrom:{}\nto:{}\nlearned:{}\nexpired:{}\nconfidence:{}\nline:{}",
-                fact.id,
-                fact.object_id.as_deref().unwrap_or(""),
-                fact.object_value,
-                fact.valid_from.as_deref().unwrap_or(""),
-                fact.valid_to.as_deref().unwrap_or(""),
-                fact.learned_at,
-                fact.expired_at.as_deref().unwrap_or(""),
+            push_evidence_value(&mut evidence, "fact-id", &fact.id);
+            push_optional_evidence_value(&mut evidence, "object-id", fact.object_id.as_deref());
+            push_evidence_value(&mut evidence, "object-value", &fact.object_value);
+            push_optional_evidence_value(&mut evidence, "valid-from", fact.valid_from.as_deref());
+            push_optional_evidence_value(&mut evidence, "valid-to", fact.valid_to.as_deref());
+            push_evidence_value(&mut evidence, "learned-at", &fact.learned_at);
+            push_optional_evidence_value(&mut evidence, "expired-at", fact.expired_at.as_deref());
+            push_optional_evidence_value(
+                &mut evidence,
+                "confidence-bits",
                 fact.confidence
-                    .map(|value| value.to_string())
-                    .unwrap_or_default(),
-                fact.line_number
-            ));
+                    .map(|value| format!("{:016x}", value.to_bits()))
+                    .as_deref(),
+            );
+            push_evidence_value(&mut evidence, "line-number", &fact.line_number.to_string());
         }
     }
-    semantic::stable_id("evidence", &evidence)
+    semantic::strong_id("evidence", &evidence)
+}
+
+fn push_evidence_value(output: &mut String, label: &str, value: &str) {
+    output.push_str(&label.len().to_string());
+    output.push(':');
+    output.push_str(label);
+    output.push(':');
+    output.push_str(&value.len().to_string());
+    output.push(':');
+    output.push_str(value);
+    output.push(';');
+}
+
+fn push_optional_evidence_value(output: &mut String, label: &str, value: Option<&str>) {
+    push_evidence_value(
+        output,
+        &format!("{label}-present"),
+        if value.is_some() { "1" } else { "0" },
+    );
+    if let Some(value) = value {
+        push_evidence_value(output, label, value);
+    }
+}
+
+fn push_evidence_values(output: &mut String, label: &str, values: &[String]) {
+    push_evidence_value(output, &format!("{label}-count"), &values.len().to_string());
+    for value in values {
+        push_evidence_value(output, label, value);
+    }
 }
 
 fn exact_active_duplicates(memories: &[Memory]) -> Vec<Conflict> {
@@ -351,6 +420,9 @@ fn relation_is_exclusive(relation: &str) -> bool {
 }
 
 fn memory_member(memory: &Memory, fact: Option<ConflictFact>, excerpt: String) -> ConflictMember {
+    let mut tags = memory.metadata.tags.clone();
+    tags.sort();
+    tags.dedup();
     ConflictMember {
         memory_id: memory.metadata.id.clone(),
         memory_path: memory
@@ -359,6 +431,12 @@ fn memory_member(memory: &Memory, fact: Option<ConflictFact>, excerpt: String) -
             .map(|path| path.display().to_string())
             .unwrap_or_else(|| format!("<memory:{}>", memory.metadata.id)),
         memory_title: memory.title(),
+        memory_type: memory.metadata.memory_type,
+        memory_kind: memory.metadata.kind,
+        tags,
+        body_hash: semantic::strong_id("body", &memory::canonical_body(&memory.body)),
+        source: memory.metadata.source.clone(),
+        source_id: memory.metadata.source_id.clone(),
         excerpt,
         fact,
     }
@@ -445,25 +523,6 @@ pub fn accept(
     fs::write(&path, raw)
         .wrap_err_with(|| format!("failed to write conflict decision {}", path.display()))?;
     Ok((acceptance, true))
-}
-
-pub fn remove_acceptance(workspace: &Workspace, conflict_id: &str) -> Result<bool> {
-    let path = acceptance_path(workspace, conflict_id)?;
-    match fs::symlink_metadata(&path) {
-        Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_file() => Err(eyre!(
-            "conflict decision path {} must be a regular file",
-            path.display()
-        )),
-        Ok(_) => {
-            fs::remove_file(&path).wrap_err_with(|| {
-                format!("failed to remove conflict decision {}", path.display())
-            })?;
-            Ok(true)
-        }
-        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
-        Err(err) => Err(err)
-            .wrap_err_with(|| format!("failed to inspect conflict decision {}", path.display())),
-    }
 }
 
 fn load_acceptances(
@@ -564,7 +623,7 @@ fn parse_acceptance(path: &Path, raw: &str) -> Result<(String, ConflictAcceptanc
         return Err(eyre!("decision must be \"keep-both\""));
     }
     let evidence_hash = required_scalar(&fields, "evidence_hash")?;
-    validate_stable_id(&evidence_hash, "evidence")?;
+    validate_evidence_id(&evidence_hash)?;
     let accepted_at = required_scalar(&fields, "accepted_at")?;
     accepted_at
         .parse::<i64>()
@@ -636,6 +695,77 @@ fn validate_stable_id(value: &str, prefix: &str) -> Result<()> {
     Ok(())
 }
 
+fn validate_strong_id(value: &str, prefix: &str) -> Result<()> {
+    let Some(hash) = value.strip_prefix(&format!("{prefix}-sha256-")) else {
+        return Err(eyre!("{prefix} digest {value:?} has an invalid prefix"));
+    };
+    if hash.len() != 64 || !hash.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(eyre!("{prefix} digest {value:?} must end in 64 hex digits"));
+    }
+    Ok(())
+}
+
+fn validate_evidence_id(value: &str) -> Result<()> {
+    if value.starts_with("evidence-sha256-") {
+        validate_strong_id(value, "evidence")
+    } else {
+        validate_stable_id(value, "evidence")
+    }
+}
+
+fn encode_string_list(values: &[String]) -> String {
+    let mut encoded = format!("{};", values.len());
+    for value in values {
+        encoded.push_str(&value.len().to_string());
+        encoded.push(':');
+        encoded.push_str(value);
+    }
+    encoded
+}
+
+fn decode_string_list(encoded: &str) -> Result<Vec<String>> {
+    let bytes = encoded.as_bytes();
+    let count_end = bytes
+        .iter()
+        .position(|byte| *byte == b';')
+        .ok_or_else(|| eyre!("encoded string list lacks its count delimiter"))?;
+    let count = encoded[..count_end]
+        .parse::<usize>()
+        .map_err(|_| eyre!("encoded string list has an invalid item count"))?;
+    let mut cursor = count_end + 1;
+    let mut values = Vec::with_capacity(count);
+    for _ in 0..count {
+        let length_end = bytes[cursor..]
+            .iter()
+            .position(|byte| *byte == b':')
+            .map(|offset| cursor + offset)
+            .ok_or_else(|| eyre!("encoded string list lacks an item length delimiter"))?;
+        let length = encoded[cursor..length_end]
+            .parse::<usize>()
+            .map_err(|_| eyre!("encoded string list has an invalid item length"))?;
+        cursor = length_end + 1;
+        let end = cursor
+            .checked_add(length)
+            .filter(|end| *end <= encoded.len() && encoded.is_char_boundary(*end))
+            .ok_or_else(|| eyre!("encoded string list item length is out of bounds"))?;
+        values.push(encoded[cursor..end].to_string());
+        cursor = end;
+    }
+    if cursor != encoded.len() {
+        return Err(eyre!("encoded string list has trailing data"));
+    }
+    Ok(values)
+}
+
+fn validate_provenance_scalar(value: Option<&str>, field: &str, conflict_id: &str) -> Result<()> {
+    if value.is_some_and(|value| value.trim().is_empty() || value.contains(['\n', '\r'])) {
+        return Err(eyre!(
+            "semantic conflict cache is invalid: conflict {conflict_id} has invalid member {field}; run `rem rebuild`"
+        ));
+    }
+    Ok(())
+}
+
 fn required_scalar(fields: &frontmatter::Frontmatter, key: &str) -> Result<String> {
     frontmatter::get_optional_scalar(fields, key)?
         .ok_or_else(|| eyre!("missing required field {key:?}"))
@@ -675,6 +805,12 @@ CREATE TABLE semantic_conflict_members (
   memory_path TEXT NOT NULL,
   memory_title TEXT NOT NULL,
   excerpt TEXT NOT NULL,
+  memory_type TEXT NOT NULL,
+  memory_kind TEXT NOT NULL,
+  tags TEXT NOT NULL,
+  body_hash TEXT NOT NULL,
+  source TEXT,
+  source_id TEXT,
   fact_id TEXT,
   object_id TEXT,
   object_value TEXT,
@@ -740,9 +876,10 @@ pub fn insert_conflicts(conn: &Connection, conflicts: &[Conflict]) -> Result<()>
             conn.execute(
                 "INSERT INTO semantic_conflict_members (
                     conflict_id, ordinal, memory_id, memory_path, memory_title, excerpt,
+                    memory_type, memory_kind, tags, body_hash, source, source_id,
                     fact_id, object_id, object_value, valid_from, valid_to, learned_at,
                     expired_at, confidence, line_number
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)",
                 params![
                     &conflict.id,
                     ordinal as i64,
@@ -750,6 +887,12 @@ pub fn insert_conflicts(conn: &Connection, conflicts: &[Conflict]) -> Result<()>
                     &member.memory_path,
                     &member.memory_title,
                     &member.excerpt,
+                    member.memory_type.to_string(),
+                    member.memory_kind.to_string(),
+                    encode_string_list(&member.tags),
+                    &member.body_hash,
+                    member.source.as_deref(),
+                    member.source_id.as_deref(),
                     fact.map(|fact| fact.id.as_str()),
                     fact.and_then(|fact| fact.object_id.as_deref()),
                     fact.map(|fact| fact.object_value.as_str()),
@@ -782,20 +925,62 @@ pub fn index_has_schema(conn: &Connection) -> Result<bool> {
         return Ok(false);
     }
 
-    let mut statement = conn.prepare("SELECT name FROM pragma_table_info('semantic_conflicts')")?;
-    let columns = statement
+    let mut conflict_statement =
+        conn.prepare("SELECT name FROM pragma_table_info('semantic_conflicts')")?;
+    let conflict_columns = conflict_statement
         .query_map([], |row| row.get::<_, String>(0))?
         .collect::<rusqlite::Result<BTreeSet<_>>>()?;
-    Ok([
+    let conflict_schema_matches = [
+        "id",
+        "kind",
         "status",
         "evidence_hash",
         "decision",
         "accepted_evidence_hash",
         "accepted_at",
         "reason",
+        "scope",
+        "subject_id",
+        "subject",
+        "relation",
+        "member_count",
     ]
     .iter()
-    .all(|column| columns.contains(*column)))
+    .all(|column| conflict_columns.contains(*column));
+    if !conflict_schema_matches {
+        return Ok(false);
+    }
+
+    let mut member_statement =
+        conn.prepare("SELECT name FROM pragma_table_info('semantic_conflict_members')")?;
+    let member_columns = member_statement
+        .query_map([], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<BTreeSet<_>>>()?;
+    Ok([
+        "conflict_id",
+        "ordinal",
+        "memory_id",
+        "memory_path",
+        "memory_title",
+        "excerpt",
+        "memory_type",
+        "memory_kind",
+        "tags",
+        "body_hash",
+        "source",
+        "source_id",
+        "fact_id",
+        "object_id",
+        "object_value",
+        "valid_from",
+        "valid_to",
+        "learned_at",
+        "expired_at",
+        "confidence",
+        "line_number",
+    ]
+    .iter()
+    .all(|column| member_columns.contains(*column)))
 }
 
 pub fn open_index(index_path: &Path) -> Result<Connection> {
@@ -884,7 +1069,7 @@ fn query_with_accepted(
             relation,
             member_count,
         ) = row?;
-        let conflict_kind = ConflictKind::from_label(&kind_label)
+        let conflict_kind = ConflictKind::from_str(&kind_label)
             .wrap_err_with(|| format!("invalid conflict {id}"))?;
         let conflict_status = ConflictStatus::from_label(&status_label)
             .wrap_err_with(|| format!("invalid conflict {id}"))?;
@@ -901,14 +1086,14 @@ fn query_with_accepted(
             ));
         }
 
-        validate_stable_id(&evidence_hash, "evidence")
+        validate_evidence_id(&evidence_hash)
             .wrap_err_with(|| format!("invalid evidence hash for conflict {id}"))?;
         let acceptance = match (decision, accepted_evidence_hash, accepted_at, reason) {
             (None, None, None, None) => None,
             (Some(decision), Some(evidence_hash), Some(accepted_at), reason)
                 if decision == "keep-both" =>
             {
-                validate_stable_id(&evidence_hash, "evidence").wrap_err_with(|| {
+                validate_evidence_id(&evidence_hash).wrap_err_with(|| {
                     format!("invalid accepted evidence hash for conflict {id}")
                 })?;
                 accepted_at.parse::<i64>().map_err(|_| {
@@ -1020,10 +1205,115 @@ pub fn find(conn: &Connection, id_or_prefix: &str) -> Result<Conflict> {
     }
 }
 
-pub fn find_exact(conn: &Connection, id: &str) -> Result<Option<Conflict>> {
-    Ok(query_all(conn, None, None)?
-        .into_iter()
-        .find(|conflict| conflict.id == id))
+pub fn validate_resolution_request(
+    workspace: &Workspace,
+    conflict: &Conflict,
+    keep: &str,
+    requested_expiration: Option<i64>,
+) -> Result<()> {
+    match conflict.kind {
+        ConflictKind::ExactActiveDuplicate => {
+            if requested_expiration.is_some() {
+                return Err(eyre!("--at only applies to exclusive-current conflicts"));
+            }
+            let memory_ids = conflict
+                .members
+                .iter()
+                .map(|member| member.memory_id.as_str())
+                .collect::<Vec<_>>();
+            select_member_id(&memory_ids, keep, "memory")?;
+            for memory_id in memory_ids.into_iter().collect::<BTreeSet<_>>() {
+                validate_resolution_source(workspace, memory_id)?;
+            }
+            Ok(())
+        }
+        ConflictKind::ExclusiveCurrent => {
+            let expiration = requested_expiration.unwrap_or_else(semantic::now_unix_seconds);
+            let now = semantic::now_unix_seconds();
+            if expiration > now {
+                return Err(eyre!(
+                    "conflict expiration time {expiration} is in the future; choose a time at or before {now}"
+                ));
+            }
+            let fact_ids = conflict
+                .members
+                .iter()
+                .filter_map(|member| member.fact.as_ref().map(|fact| fact.id.as_str()))
+                .collect::<Vec<_>>();
+            let kept_id = select_member_id(&fact_ids, keep, "fact")?;
+            let kept_fact = conflict
+                .members
+                .iter()
+                .filter_map(|member| member.fact.as_ref())
+                .find(|fact| fact.id == kept_id)
+                .ok_or_else(|| eyre!("kept fact {kept_id} disappeared from conflict evidence"))?;
+
+            let mut by_memory = BTreeMap::<String, BTreeSet<String>>::new();
+            for member in &conflict.members {
+                let fact = member.fact.as_ref().ok_or_else(|| {
+                    eyre!("exclusive conflict {} has non-fact evidence", conflict.id)
+                })?;
+                if !semantic::semantic_object_parts_match(
+                    kept_fact.object_id.as_deref(),
+                    &kept_fact.object_value,
+                    fact.object_id.as_deref(),
+                    &fact.object_value,
+                ) {
+                    by_memory
+                        .entry(member.memory_id.clone())
+                        .or_default()
+                        .insert(fact.id.clone());
+                }
+            }
+            if by_memory.values().all(BTreeSet::is_empty) {
+                return Err(eyre!(
+                    "conflict {} has no competing facts to expire",
+                    conflict.id
+                ));
+            }
+
+            let mut sources = BTreeMap::new();
+            for memory_id in conflict
+                .members
+                .iter()
+                .map(|member| member.memory_id.as_str())
+                .collect::<BTreeSet<_>>()
+            {
+                sources.insert(
+                    memory_id.to_string(),
+                    validate_resolution_source(workspace, memory_id)?,
+                );
+            }
+            for (memory_id, fact_ids) in by_memory {
+                let source = sources.get(&memory_id).ok_or_else(|| {
+                    eyre!("conflict source memory {memory_id} disappeared during preflight")
+                })?;
+                semantic::expire_facts(source, &fact_ids, expiration)?;
+            }
+            Ok(())
+        }
+    }
+}
+
+fn validate_resolution_source(workspace: &Workspace, memory_id: &str) -> Result<Memory> {
+    let source = memory::find_memory(workspace, memory_id, false)?;
+    memory::ensure_active_memory(&source, "used for conflict resolution")?;
+    let path = source.path.as_deref().ok_or_else(|| {
+        eyre!(
+            "conflict source memory {} has no vault path",
+            source.metadata.id
+        )
+    })?;
+    memory::ensure_mutable_memory_path(path)?;
+    let metadata = fs::symlink_metadata(path)
+        .wrap_err_with(|| format!("failed to inspect conflict source {}", path.display()))?;
+    if !metadata.is_file() {
+        return Err(eyre!(
+            "conflict source path {} must be a regular file",
+            path.display()
+        ));
+    }
+    Ok(source)
 }
 
 pub fn apply_resolution(
@@ -1139,6 +1429,7 @@ fn table_exists(conn: &Connection, table: &str) -> Result<bool> {
 fn load_members(conn: &Connection, conflict_id: &str) -> Result<Vec<ConflictMember>> {
     let mut statement = conn.prepare(
         "SELECT ordinal, memory_id, memory_path, memory_title, excerpt,
+                memory_type, memory_kind, tags, body_hash, source, source_id,
                 fact_id, object_id, object_value, valid_from, valid_to, learned_at,
                 expired_at, confidence, line_number
          FROM semantic_conflict_members
@@ -1152,15 +1443,21 @@ fn load_members(conn: &Connection, conflict_id: &str) -> Result<Vec<ConflictMemb
             row.get::<_, String>(2)?,
             row.get::<_, String>(3)?,
             row.get::<_, String>(4)?,
-            row.get::<_, Option<String>>(5)?,
-            row.get::<_, Option<String>>(6)?,
-            row.get::<_, Option<String>>(7)?,
-            row.get::<_, Option<String>>(8)?,
+            row.get::<_, String>(5)?,
+            row.get::<_, String>(6)?,
+            row.get::<_, String>(7)?,
+            row.get::<_, String>(8)?,
             row.get::<_, Option<String>>(9)?,
             row.get::<_, Option<String>>(10)?,
             row.get::<_, Option<String>>(11)?,
-            row.get::<_, Option<f64>>(12)?,
-            row.get::<_, Option<i64>>(13)?,
+            row.get::<_, Option<String>>(12)?,
+            row.get::<_, Option<String>>(13)?,
+            row.get::<_, Option<String>>(14)?,
+            row.get::<_, Option<String>>(15)?,
+            row.get::<_, Option<String>>(16)?,
+            row.get::<_, Option<String>>(17)?,
+            row.get::<_, Option<f64>>(18)?,
+            row.get::<_, Option<i64>>(19)?,
         ))
     })?;
 
@@ -1172,6 +1469,12 @@ fn load_members(conn: &Connection, conflict_id: &str) -> Result<Vec<ConflictMemb
             memory_path,
             memory_title,
             excerpt,
+            memory_type,
+            memory_kind,
+            encoded_tags,
+            body_hash,
+            source,
+            source_id,
             fact_id,
             object_id,
             object_value,
@@ -1188,6 +1491,33 @@ fn load_members(conn: &Connection, conflict_id: &str) -> Result<Vec<ConflictMemb
                 "semantic conflict cache is invalid: conflict {conflict_id} has ordinal {ordinal}, expected {expected_ordinal}; run `rem rebuild`"
             ));
         }
+        let memory_type = MemoryType::from_str(&memory_type).map_err(|_| {
+            eyre!(
+                "semantic conflict cache is invalid: conflict {conflict_id} has invalid memory_type; run `rem rebuild`"
+            )
+        })?;
+        let memory_kind = MemoryKind::from_str(&memory_kind).map_err(|_| {
+            eyre!(
+                "semantic conflict cache is invalid: conflict {conflict_id} has invalid memory_kind; run `rem rebuild`"
+            )
+        })?;
+        let tags = decode_string_list(&encoded_tags).wrap_err_with(|| {
+            format!(
+                "semantic conflict cache is invalid: conflict {conflict_id} has invalid member tags; run `rem rebuild`"
+            )
+        })?;
+        if tags.iter().any(|tag| tag.is_empty()) || tags.windows(2).any(|pair| pair[0] >= pair[1]) {
+            return Err(eyre!(
+                "semantic conflict cache is invalid: conflict {conflict_id} has unsorted or duplicate member tags; run `rem rebuild`"
+            ));
+        }
+        validate_strong_id(&body_hash, "body").wrap_err_with(|| {
+            format!(
+                "semantic conflict cache is invalid: conflict {conflict_id} has invalid body_hash; run `rem rebuild`"
+            )
+        })?;
+        validate_provenance_scalar(source.as_deref(), "source", conflict_id)?;
+        validate_provenance_scalar(source_id.as_deref(), "source_id", conflict_id)?;
         if confidence.is_some_and(|value| !value.is_finite() || !(0.0..=1.0).contains(&value)) {
             return Err(eyre!(
                 "semantic conflict cache is invalid: conflict {conflict_id} has invalid confidence; run `rem rebuild`"
@@ -1251,6 +1581,12 @@ fn load_members(conn: &Connection, conflict_id: &str) -> Result<Vec<ConflictMemb
             memory_id,
             memory_path,
             memory_title,
+            memory_type,
+            memory_kind,
+            tags,
+            body_hash,
+            source,
+            source_id,
             excerpt,
             fact,
         });
@@ -1285,10 +1621,13 @@ fn select_member_id(candidates: &[&str], selector: &str, label: &str) -> Result<
 mod tests {
     use std::{
         collections::BTreeMap,
+        fs,
         path::{Path, PathBuf},
+        process,
+        time::{SystemTime, UNIX_EPOCH},
     };
 
-    use rusqlite::Connection;
+    use rusqlite::{Connection, params};
 
     use super::{
         ConflictAcceptance, ConflictKind, ConflictStatus, apply_acceptance_map, create_schema,
@@ -1296,9 +1635,44 @@ mod tests {
         render_acceptance, select_member_id, validate_reason,
     };
     use crate::{
-        memory::{Memory, MemoryKind, MemoryMetadata, MemoryScope, MemoryStatus, MemoryType},
+        config::{ProfileConfig, StorageMode},
+        memory::{
+            self as memory_store, Memory, MemoryKind, MemoryMetadata, MemoryScope, MemoryStatus,
+            MemoryType,
+        },
         semantic::{self, SemanticExtraction},
+        workspace::Workspace,
     };
+
+    struct TempWorkspace {
+        root: PathBuf,
+        workspace: Workspace,
+    }
+
+    impl TempWorkspace {
+        fn new(label: &str) -> Self {
+            let nonce = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let root = std::env::temp_dir()
+                .join(format!("rem-conflict-{label}-{}-{nonce}", process::id()));
+            fs::create_dir(&root).unwrap();
+            let workspace = Workspace::new(&ProfileConfig {
+                name: "test".to_string(),
+                root: root.clone(),
+                storage: StorageMode::Local,
+            });
+            workspace.ensure_layout().unwrap();
+            Self { root, workspace }
+        }
+    }
+
+    impl Drop for TempWorkspace {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.root);
+        }
+    }
 
     fn memory(id: &str, scope: MemoryScope, status: MemoryStatus, body: &str) -> Memory {
         Memory {
@@ -1439,6 +1813,63 @@ mod tests {
         assert_eq!(expanded_conflicts[0].id, conflict.id);
         assert_eq!(expanded_conflicts[0].members.len(), 3);
         assert_ne!(expanded_conflicts[0].evidence_hash, conflict.evidence_hash);
+    }
+
+    #[test]
+    fn evidence_binds_memory_metadata_body_and_provenance_but_normalizes_tag_order() {
+        let mut first = memory(
+            "a",
+            MemoryScope::User,
+            MemoryStatus::Active,
+            "# Editor A\n@fact User | PREFERS | Vim | valid_from=1",
+        );
+        first.metadata.tags = vec!["zeta".to_string(), "alpha".to_string()];
+        let second = memory(
+            "b",
+            MemoryScope::User,
+            MemoryStatus::Active,
+            "# Editor B\n@fact User | PREFERS | Helix | valid_from=1",
+        );
+        let detect = |candidate: Memory| {
+            let memories = vec![candidate, second.clone()];
+            detect_at(&memories, &extractions(&memories), 100).unwrap()[0]
+                .evidence_hash
+                .clone()
+        };
+        let baseline = detect(first.clone());
+        assert!(baseline.starts_with("evidence-sha256-"));
+        assert_eq!(baseline.len(), "evidence-sha256-".len() + 64);
+
+        let mut reordered_tags = first.clone();
+        reordered_tags.metadata.tags.reverse();
+        assert_eq!(detect(reordered_tags), baseline);
+
+        let mut changed = Vec::new();
+        let mut tagged = first.clone();
+        tagged.metadata.tags.push("critical".to_string());
+        changed.push(detect(tagged));
+        let mut kind = first.clone();
+        kind.metadata.kind = MemoryKind::Preference;
+        changed.push(detect(kind));
+        let mut memory_type = first.clone();
+        memory_type.metadata.memory_type = MemoryType::Short;
+        changed.push(detect(memory_type));
+        let mut body = first.clone();
+        body.body = "# Editor A revised\n@fact User | PREFERS | Vim | valid_from=1".to_string();
+        changed.push(detect(body));
+        let mut source = first.clone();
+        source.metadata.source = Some("import".to_string());
+        changed.push(detect(source));
+        let mut source_id = first.clone();
+        source_id.metadata.source_id = Some("event-1".to_string());
+        changed.push(detect(source_id));
+        let mut title = first.clone();
+        title.metadata.title = Some("Pinned title".to_string());
+        changed.push(detect(title));
+
+        for evidence in changed {
+            assert_ne!(evidence, baseline);
+        }
     }
 
     #[test]
@@ -1765,6 +2196,153 @@ mod tests {
     }
 
     #[test]
+    fn expanded_member_cache_round_trips_and_rejects_corruption() {
+        let mut first = memory(
+            "a",
+            MemoryScope::User,
+            MemoryStatus::Active,
+            "# A\n@fact User | PREFERS | Vim | valid_from=1",
+        );
+        first.metadata.memory_type = MemoryType::Short;
+        first.metadata.kind = MemoryKind::Preference;
+        first.metadata.tags = vec!["zeta".to_string(), "alpha".to_string()];
+        first.metadata.title = Some("Pinned A".to_string());
+        first.metadata.source = Some("import".to_string());
+        first.metadata.source_id = Some("event-a".to_string());
+        let second = memory(
+            "b",
+            MemoryScope::User,
+            MemoryStatus::Active,
+            "# B\n@fact User | PREFERS | Helix | valid_from=1",
+        );
+        let memories = vec![first, second];
+        let conflicts = detect_at(&memories, &extractions(&memories), 100).unwrap();
+        let conflict_id = conflicts[0].id.clone();
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE memories (id TEXT PRIMARY KEY);
+             CREATE TABLE semantic_facts (id TEXT PRIMARY KEY);",
+        )
+        .unwrap();
+        create_schema(&conn).unwrap();
+        for member in &conflicts[0].members {
+            conn.execute(
+                "INSERT OR IGNORE INTO memories (id) VALUES (?1)",
+                [&member.memory_id],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT OR IGNORE INTO semantic_facts (id) VALUES (?1)",
+                [&member.fact.as_ref().unwrap().id],
+            )
+            .unwrap();
+        }
+        insert_conflicts(&conn, &conflicts).unwrap();
+
+        assert!(index_has_schema(&conn).unwrap());
+        assert_eq!(query(&conn, None, None).unwrap(), conflicts);
+        let cached = query(&conn, None, None).unwrap();
+        let first = cached[0]
+            .members
+            .iter()
+            .find(|member| member.memory_id == "a")
+            .unwrap();
+        assert_eq!(first.memory_type, MemoryType::Short);
+        assert_eq!(first.memory_kind, MemoryKind::Preference);
+        assert_eq!(first.tags, ["alpha", "zeta"]);
+        assert!(first.body_hash.starts_with("body-sha256-"));
+        assert_eq!(first.source.as_deref(), Some("import"));
+        assert_eq!(first.source_id.as_deref(), Some("event-a"));
+        assert_eq!(first.memory_title, "Pinned A");
+
+        let original = conn
+            .query_row(
+                "SELECT memory_kind, tags, body_hash, source
+                 FROM semantic_conflict_members
+                 WHERE conflict_id = ?1 AND memory_id = 'a'",
+                [&conflict_id],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, Option<String>>(3)?,
+                    ))
+                },
+            )
+            .unwrap();
+
+        conn.execute(
+            "UPDATE semantic_conflict_members SET memory_kind = 'invalid' WHERE conflict_id = ?1 AND memory_id = 'a'",
+            [&conflict_id],
+        )
+        .unwrap();
+        assert!(
+            query(&conn, None, None)
+                .unwrap_err()
+                .to_string()
+                .contains("invalid memory_kind")
+        );
+        conn.execute(
+            "UPDATE semantic_conflict_members SET memory_kind = ?1 WHERE conflict_id = ?2 AND memory_id = 'a'",
+            params![original.0, &conflict_id],
+        )
+        .unwrap();
+
+        conn.execute(
+            "UPDATE semantic_conflict_members SET tags = '1;1:atrailing' WHERE conflict_id = ?1 AND memory_id = 'a'",
+            [&conflict_id],
+        )
+        .unwrap();
+        assert!(
+            query(&conn, None, None)
+                .unwrap_err()
+                .to_string()
+                .contains("invalid member tags")
+        );
+        conn.execute(
+            "UPDATE semantic_conflict_members SET tags = ?1 WHERE conflict_id = ?2 AND memory_id = 'a'",
+            params![original.1, &conflict_id],
+        )
+        .unwrap();
+
+        conn.execute(
+            "UPDATE semantic_conflict_members SET body_hash = 'body-0000000000000000' WHERE conflict_id = ?1 AND memory_id = 'a'",
+            [&conflict_id],
+        )
+        .unwrap();
+        assert!(
+            query(&conn, None, None)
+                .unwrap_err()
+                .to_string()
+                .contains("invalid body_hash")
+        );
+        conn.execute(
+            "UPDATE semantic_conflict_members SET body_hash = ?1 WHERE conflict_id = ?2 AND memory_id = 'a'",
+            params![original.2, &conflict_id],
+        )
+        .unwrap();
+
+        conn.execute(
+            "UPDATE semantic_conflict_members SET source = '' WHERE conflict_id = ?1 AND memory_id = 'a'",
+            [&conflict_id],
+        )
+        .unwrap();
+        assert!(
+            query(&conn, None, None)
+                .unwrap_err()
+                .to_string()
+                .contains("invalid member source")
+        );
+        conn.execute(
+            "UPDATE semantic_conflict_members SET source = ?1 WHERE conflict_id = ?2 AND memory_id = 'a'",
+            params![original.3, &conflict_id],
+        )
+        .unwrap();
+        assert_eq!(query(&conn, None, None).unwrap(), conflicts);
+    }
+
+    #[test]
     fn accepted_rows_are_hidden_by_default_but_remain_queryable() {
         let memories = vec![
             memory(
@@ -1833,6 +2411,40 @@ mod tests {
     }
 
     #[test]
+    fn cache_schema_requires_expanded_member_evidence_columns() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE memories (id TEXT PRIMARY KEY);
+             CREATE TABLE semantic_facts (id TEXT PRIMARY KEY);",
+        )
+        .unwrap();
+        create_schema(&conn).unwrap();
+        conn.execute_batch(
+            "DROP TABLE semantic_conflict_members;
+             CREATE TABLE semantic_conflict_members (
+               conflict_id TEXT NOT NULL,
+               ordinal INTEGER NOT NULL,
+               memory_id TEXT NOT NULL,
+               memory_path TEXT NOT NULL,
+               memory_title TEXT NOT NULL,
+               excerpt TEXT NOT NULL,
+               fact_id TEXT,
+               object_id TEXT,
+               object_value TEXT,
+               valid_from TEXT,
+               valid_to TEXT,
+               learned_at TEXT,
+               expired_at TEXT,
+               confidence REAL,
+               line_number INTEGER
+             );",
+        )
+        .unwrap();
+
+        assert!(!index_has_schema(&conn).unwrap());
+    }
+
+    #[test]
     fn derived_conflict_members_require_indexed_sources() {
         let memories = vec![
             memory(
@@ -1859,6 +2471,104 @@ mod tests {
 
         let error = insert_conflicts(&conn, &conflicts).unwrap_err().to_string();
         assert!(error.contains("FOREIGN KEY constraint failed"));
+    }
+
+    #[test]
+    fn resolution_preflight_validates_all_sources_and_never_writes() {
+        let repository = TempWorkspace::new("resolution-preflight");
+        let duplicate_body = "# Same\nidentical";
+        let first = memory_store::write_memory(
+            &repository.workspace,
+            &memory("a", MemoryScope::User, MemoryStatus::Active, duplicate_body),
+        )
+        .unwrap();
+        let second = memory_store::write_memory(
+            &repository.workspace,
+            &memory("b", MemoryScope::User, MemoryStatus::Active, duplicate_body),
+        )
+        .unwrap();
+        let memories = vec![first.clone(), second.clone()];
+        let duplicate = detect_at(&memories, &BTreeMap::new(), 100)
+            .unwrap()
+            .remove(0);
+        let first_path = first.path.as_ref().unwrap();
+        let second_path = second.path.as_ref().unwrap();
+        let before = (
+            fs::read(first_path).unwrap(),
+            fs::read(second_path).unwrap(),
+        );
+
+        super::validate_resolution_request(&repository.workspace, &duplicate, "a", None).unwrap();
+        assert_eq!(fs::read(first_path).unwrap(), before.0);
+        assert_eq!(fs::read(second_path).unwrap(), before.1);
+        assert!(
+            super::validate_resolution_request(&repository.workspace, &duplicate, "a", Some(1))
+                .unwrap_err()
+                .to_string()
+                .contains("--at only applies")
+        );
+
+        let old = memory_store::write_memory(
+            &repository.workspace,
+            &memory(
+                "old",
+                MemoryScope::User,
+                MemoryStatus::Active,
+                "# Old\n@fact User | PREFERS | Vim | valid_from=1",
+            ),
+        )
+        .unwrap();
+        let new = memory_store::write_memory(
+            &repository.workspace,
+            &memory(
+                "new",
+                MemoryScope::User,
+                MemoryStatus::Active,
+                "# New\n@fact User | PREFERS | Helix | valid_from=1",
+            ),
+        )
+        .unwrap();
+        let semantic_memories = vec![old.clone(), new.clone()];
+        let semantic_conflict =
+            detect_at(&semantic_memories, &extractions(&semantic_memories), 100)
+                .unwrap()
+                .into_iter()
+                .find(|conflict| conflict.kind == ConflictKind::ExclusiveCurrent)
+                .unwrap();
+        let keep = semantic_conflict
+            .members
+            .iter()
+            .find(|member| member.memory_id == "new")
+            .unwrap()
+            .fact
+            .as_ref()
+            .unwrap()
+            .id
+            .clone();
+        let old_path = old.path.as_ref().unwrap();
+        let new_path = new.path.as_ref().unwrap();
+        let before = (fs::read(old_path).unwrap(), fs::read(new_path).unwrap());
+
+        super::validate_resolution_request(
+            &repository.workspace,
+            &semantic_conflict,
+            &keep,
+            Some(50),
+        )
+        .unwrap();
+        assert_eq!(fs::read(old_path).unwrap(), before.0);
+        assert_eq!(fs::read(new_path).unwrap(), before.1);
+        assert!(
+            super::validate_resolution_request(
+                &repository.workspace,
+                &semantic_conflict,
+                &keep,
+                Some(0),
+            )
+            .unwrap_err()
+            .to_string()
+            .contains("expired_at must be later than valid_from")
+        );
     }
 
     #[test]

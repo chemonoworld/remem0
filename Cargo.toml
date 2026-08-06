@@ -1,6 +1,6 @@
 [package]
 name = "rem"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
 
 [dependencies]
@@ -12,5 +12,6 @@ owo-colors = "4.3.0"
 ratatui = "0.30.2"
 rusqlite = { version = "0.37.0", features = ["bundled"] }
 serde = { version = "1.0.228", features = ["derive"] }
+sha2 = "0.10.9"
 toml = "1.1.2"
 unicode-normalization = "0.1.25"
