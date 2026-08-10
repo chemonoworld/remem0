@@ -2,7 +2,6 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fmt, fs, io,
     path::{Path, PathBuf},
-    process::Command,
     str::FromStr,
 };
 
@@ -12,6 +11,7 @@ use serde::Deserialize;
 use crate::{
     conflict::{Conflict, ConflictKind, ConflictStatus, DecisionDiagnostic},
     frontmatter::{self, FieldValue},
+    git_command,
     memory::{self, Memory},
     semantic::{self, SemanticExtraction, SemanticFact},
     workspace::{self, Workspace},
@@ -2318,9 +2318,7 @@ fn merge_body_reference_map(
 }
 
 fn validate_history_append_only(workspace: &Workspace) -> Result<()> {
-    let revisions = Command::new("git")
-        .arg("-C")
-        .arg(workspace.root())
+    let revisions = git_command::in_repository(workspace.root())
         .args(["rev-list", "--all"])
         .output()?;
     if !revisions.status.success() {
@@ -2332,9 +2330,7 @@ fn validate_history_append_only(workspace: &Workspace) -> Result<()> {
         String::from_utf8(revisions.stdout).wrap_err("Git revision output is not valid UTF-8")?;
     let mut historical = BTreeMap::<String, Vec<u8>>::new();
     for revision in revisions.lines().filter(|revision| !revision.is_empty()) {
-        let listed = Command::new("git")
-            .arg("-C")
-            .arg(workspace.root())
+        let listed = git_command::in_repository(workspace.root())
             .args([
                 "ls-tree",
                 "-r",
@@ -2368,9 +2364,7 @@ fn validate_history_append_only(workspace: &Workspace) -> Result<()> {
                     "tracked conflict history path {relative:?} is invalid"
                 ));
             }
-            let shown = Command::new("git")
-                .arg("-C")
-                .arg(workspace.root())
+            let shown = git_command::in_repository(workspace.root())
                 .args(["show", &format!("{revision}:{relative}")])
                 .output()?;
             if !shown.status.success() {

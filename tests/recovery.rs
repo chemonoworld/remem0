@@ -133,6 +133,11 @@ impl RecoveryProject {
         paths.sort();
         paths
     }
+
+    fn permit_recovery_after_observed_child_exit(&self) {
+        #[cfg(not(target_os = "linux"))]
+        fs::remove_file(self.transaction_root().join("active.lock")).unwrap();
+    }
 }
 
 impl Drop for RecoveryProject {
@@ -192,6 +197,7 @@ fn assert_precommit_crash_rolls_back(failpoint: &str, expected_phase: &str) {
         );
     }
 
+    project.permit_recovery_after_observed_child_exit();
     let recovered = project.rem_ok(&["recover"]);
     assert!(recovered.contains("rolled-back"), "{recovered}");
     assert_eq!(project.head(), head_before);
@@ -242,6 +248,8 @@ fn recover_after_commit_completes_only_the_exact_transaction_commit() {
         .to_owned();
     let journal = fs::read_to_string(journals[0].join("journal.toml")).unwrap();
     assert_eq!(journal_field(&journal, "phase"), Some("committed"));
+    let device_label = journal_field(&journal, "device_label")
+        .expect("new transaction journal must persist the derived device label");
     assert_eq!(
         journal_field(&journal, "commit_id"),
         Some(committed_head.as_str())
@@ -253,7 +261,14 @@ fn recover_after_commit_completes_only_the_exact_transaction_commit() {
             .any(|line| line == format!("Rem-Transaction: {transaction_id}")),
         "commit does not contain the journal's exact transaction trailer: {commit_message:?}"
     );
+    assert!(
+        commit_message
+            .lines()
+            .any(|line| line == format!("Rem-Device: {device_label}")),
+        "commit does not contain the journal's exact device trailer: {commit_message:?}"
+    );
 
+    project.permit_recovery_after_observed_child_exit();
     let recovered = project.rem_ok(&["recover"]);
     assert!(recovered.contains("completed"), "{recovered}");
     assert_eq!(project.head(), committed_head);
@@ -300,6 +315,7 @@ fn recover_refuses_a_diverged_non_transaction_commit_and_keeps_the_journal() {
         "unrelated divergent commit",
     ]);
 
+    project.permit_recovery_after_observed_child_exit();
     let recovery = project.rem(&["recover"]);
     assert!(
         !recovery.status.success(),

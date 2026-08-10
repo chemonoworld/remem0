@@ -13,6 +13,9 @@ The active, intentionally small development backlog is in [TODO.md](TODO.md).
 - SQLite FTS5/BM25 plus deterministic local TF-IDF vector search form a
   rebuildable vault-local cache. Memory mutations rebuild both indexes inside
   the same transaction before Git commit.
+- REM-created commits carry a privacy-preserving `Rem-Device` trailer. SQLite
+  derives a commit-to-device cache from all commits reachable through local
+  refs; legacy and unlabeled commits remain `UNDEFINED`.
 - The same SQLite cache also stores a derived temporal semantic graph MVP:
   source episodes, entities, facts, source links, and a small controlled
   relation ontology. Rebuild also derives deterministic, non-blocking conflict
@@ -172,6 +175,49 @@ changes. Destructive restore additionally requires
 `--approve-restore-external commit:<exact-vault-root>`. Externally changed
 critical memories require one exact `--approve-critical commit:<memory-id>` per
 source, including when a critical tag was removed or the file was deleted.
+
+### Device labels and upgrades
+
+REM 0.4.1 adds a `Rem-Device` trailer to every REM-created commit. The value is
+an OS name plus a 128-bit REM-specific fingerprint, for example
+`macos-0123456789abcdef0123456789abcdef`. REM reads the native installation ID
+on Linux, macOS, Windows, supported BSDs, and illumos, then derives the public
+value with HMAC-SHA256. Only normalized 128-bit or 256-bit identifiers are
+accepted; short identifiers such as a typical 32-bit illumos host ID are too
+weak to publish as a privacy-preserving pseudonym and therefore fall back to
+`UNDEFINED`. The raw machine ID is never written to Git, SQLite, terminal
+output, or transaction journals. If the platform value is missing, invalid,
+all zeroes, unsupported, weak, or unreadable, REM records
+`Rem-Device: UNDEFINED` and continues the transaction.
+
+Existing commits are not rewritten during upgrade. `rem rebuild` recreates the
+local `commit_devices` SQLite table from every commit reachable through local
+Git refs. Commits without exactly one valid final `Rem-Device` trailer,
+including all pre-0.4.1 and ordinary manual Git commits, are indexed as
+`UNDEFINED`. The next REM mutation also performs this rebuild automatically.
+`rem doctor` compares that derived mapping to current reachable Git history, so
+missing, extra, misattributed, corrupt, or simply stale rows are reported with
+rebuild advice. It also reports the current label and the known, distinct, and
+undefined commit counts. To inspect the durable and derived forms directly:
+
+```sh
+git log --all --format='%h %s %(trailers:key=Rem-Device,valueonly)'
+sqlite3 .rem/cache/index.sqlite \
+  'SELECT device_label, COUNT(*) FROM commit_devices GROUP BY device_label;'
+```
+
+Treat direct SQLite access as short-lived, read-only inspection. Do not keep the
+cache open in WAL mode while running REM: if `index.sqlite-wal`,
+`index.sqlite-shm`, or `index.sqlite-journal` exists, REM refuses to replace the
+index and preserves the existing cache. Close the external SQLite connection
+and retry `rem rebuild`.
+
+A device label identifies an OS installation, not verified physical hardware.
+Reinstallation, machine-ID regeneration, or some VM operations can change it;
+cloned OS images can share it. Git trailers can also be forged, so labels are
+provenance hints rather than authentication or attestation. Because the same
+REM-specific pseudonym is stable across vaults, publishing multiple vaults can
+make their commits linkable to the same pseudonymous device.
 
 Approval tokens are exact and non-transferable:
 

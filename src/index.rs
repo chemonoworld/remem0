@@ -9,7 +9,9 @@ use std::{
 use color_eyre::eyre::{Result, WrapErr};
 use rusqlite::{Connection, params};
 
-use crate::{conflict, conflict_batch, memory, search, semantic, vector, workspace::Workspace};
+use crate::{
+    conflict, conflict_batch, git_history, memory, search, semantic, vector, workspace::Workspace,
+};
 
 pub fn rebuild_to_path(workspace: &Workspace, index_path: &Path) -> Result<RebuildReport> {
     if let Some(parent) = index_path.parent() {
@@ -146,6 +148,7 @@ pub fn rebuild_to_path(workspace: &Workspace, index_path: &Path) -> Result<Rebui
     conflict::insert_conflicts(&conn, &conflicts)?;
     let (semantic_entities, semantic_episodes, semantic_facts) = semantic::fact_counts(&conn)?;
     let semantic_conflicts = conflict::count(&conn)?;
+    let device_history = git_history::rebuild(&conn, workspace)?;
 
     Ok(RebuildReport {
         indexed,
@@ -156,6 +159,9 @@ pub fn rebuild_to_path(workspace: &Workspace, index_path: &Path) -> Result<Rebui
         semantic_conflicts,
         vector_documents: vector_report.active_documents,
         vector_terms: vector_report.terms,
+        commits: device_history.commits,
+        devices: device_history.devices,
+        undefined_commits: device_history.undefined_commits,
         index_path: index_path.display().to_string(),
     })
 }
@@ -169,6 +175,35 @@ pub fn temp_index_path(workspace: &Workspace, label: &str) -> PathBuf {
         "index.sqlite.tmp-{label}-{}-{nanos}",
         process::id()
     ))
+}
+
+pub fn publish_rebuilt_index(rebuilt_path: &Path, index_path: &Path) -> Result<()> {
+    for suffix in ["-journal", "-wal", "-shm"] {
+        let mut sidecar = index_path.as_os_str().to_os_string();
+        sidecar.push(suffix);
+        let sidecar = PathBuf::from(sidecar);
+        match fs::symlink_metadata(&sidecar) {
+            Ok(_) => {
+                return Err(color_eyre::eyre::eyre!(
+                    "cannot replace {} while SQLite sidecar {} exists; close external SQLite connections and retry",
+                    index_path.display(),
+                    sidecar.display()
+                ));
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                return Err(err)
+                    .wrap_err_with(|| format!("failed to inspect {}", sidecar.display()));
+            }
+        }
+    }
+    fs::rename(rebuilt_path, index_path).wrap_err_with(|| {
+        format!(
+            "failed to replace {} with {}",
+            index_path.display(),
+            rebuilt_path.display()
+        )
+    })
 }
 
 pub fn diagnostics_count(workspace: &Workspace) -> Result<usize> {
@@ -236,6 +271,7 @@ CREATE TABLE diagnostics (
     vector::create_schema(conn)?;
     semantic::create_schema(conn)?;
     conflict::create_schema(conn)?;
+    git_history::create_schema(conn)?;
     Ok(())
 }
 
@@ -303,5 +339,8 @@ pub struct RebuildReport {
     pub semantic_conflicts: usize,
     pub vector_documents: usize,
     pub vector_terms: usize,
+    pub commits: usize,
+    pub devices: usize,
+    pub undefined_commits: usize,
     pub index_path: String,
 }

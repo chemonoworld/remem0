@@ -64,6 +64,19 @@ impl TempProject {
         command.output().unwrap()
     }
 
+    fn rem_ok_with_env(&self, args: &[&str], set: &[(&str, &str)]) -> String {
+        let output = self.rem_with_env(args, set, &[]);
+        if !output.status.success() {
+            panic!(
+                "command failed: {:?}\nstdout:\n{}\nstderr:\n{}",
+                args,
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        String::from_utf8(output.stdout).unwrap()
+    }
+
     fn rem_ok(&self, args: &[&str]) -> String {
         self.rem_ok_in(args, &self.root)
     }
@@ -326,6 +339,353 @@ fn init_add_list_show_update_delete_flow() {
             .unwrap()
             .next()
             .is_some()
+    );
+    assert_git_clean(&project);
+}
+
+#[test]
+fn device_labels_commit_and_migrate_legacy_history_without_rewriting_it() {
+    let project = TempProject::new("device-label-migration");
+    let native_id = "00112233-4455-6677-8899-AABBCCDDEEFF";
+    let other_native_id = "10112233-4455-6677-8899-AABBCCDDEEFF";
+    let test_env = [("REM_TEST_MACHINE_ID", native_id)];
+    let other_test_env = [("REM_TEST_MACHINE_ID", other_native_id)];
+    project.init_git_vault();
+    project.rem_ok_with_env(
+        &[
+            "init",
+            "--root",
+            path_str(&project.vault),
+            "--storage",
+            "git",
+        ],
+        &test_env,
+    );
+
+    let initial_commit = project.head();
+    let initial_message = project.git_ok(&["show", "-s", "--format=%B", &initial_commit]);
+    let device_label = initial_message
+        .lines()
+        .find_map(|line| line.strip_prefix("Rem-Device: "))
+        .expect("REM init commit must contain a device label")
+        .to_string();
+    assert!(
+        device_label.starts_with(&format!("{}-", std::env::consts::OS)),
+        "unexpected device label: {device_label}"
+    );
+    assert_eq!(
+        device_label.len(),
+        std::env::consts::OS.len() + 1 + 32,
+        "device label must expose only a 128-bit pseudonym"
+    );
+    assert!(!initial_message.contains(native_id));
+
+    fs::write(project.vault.join("legacy.md"), "legacy manual commit\n").unwrap();
+    project.git_commit_all("manual commit without a device trailer");
+    let legacy_commit = project.head();
+    let history_before = project.git_ok(&["rev-list", "--all"]);
+
+    let rebuild = project.rem_ok_with_env(&["rebuild"], &test_env);
+    assert!(rebuild.contains("commits=2"), "{rebuild}");
+    assert!(rebuild.contains("devices=1"), "{rebuild}");
+    assert!(rebuild.contains("undefined_commits=1"), "{rebuild}");
+    assert_eq!(project.git_ok(&["rev-list", "--all"]), history_before);
+
+    let index_path = project.vault.join(".rem/cache/index.sqlite");
+    let conn = rusqlite::Connection::open(&index_path).unwrap();
+    let indexed_initial = conn
+        .query_row(
+            "SELECT device_label FROM commit_devices WHERE commit_id = ?1",
+            [&initial_commit],
+            |row| row.get::<_, String>(0),
+        )
+        .unwrap();
+    let indexed_legacy = conn
+        .query_row(
+            "SELECT device_label FROM commit_devices WHERE commit_id = ?1",
+            [&legacy_commit],
+            |row| row.get::<_, String>(0),
+        )
+        .unwrap();
+    assert_eq!(indexed_initial, device_label);
+    assert_eq!(indexed_legacy, "UNDEFINED");
+    drop(conn);
+
+    project.rem_ok_with_env(
+        &[
+            "add",
+            "--short",
+            "# Device indexed\npost-commit cache update",
+        ],
+        &test_env,
+    );
+    let labeled_commit = project.head();
+    let conn = rusqlite::Connection::open(&index_path).unwrap();
+    assert_eq!(
+        conn.query_row(
+            "SELECT device_label FROM commit_devices WHERE commit_id = ?1",
+            [&labeled_commit],
+            |row| row.get::<_, String>(0),
+        )
+        .unwrap(),
+        device_label,
+        "the post-commit cache update must include the commit just created"
+    );
+    drop(conn);
+
+    project.rem_ok_with_env(
+        &[
+            "add",
+            "--short",
+            "# Other device indexed\nsecond device cache update",
+        ],
+        &other_test_env,
+    );
+    let other_device_commit = project.head();
+    let other_message = project.git_ok(&["show", "-s", "--format=%B", &other_device_commit]);
+    let other_device_label = other_message
+        .lines()
+        .find_map(|line| line.strip_prefix("Rem-Device: "))
+        .expect("second REM device commit must contain a device label");
+    assert_ne!(other_device_label, device_label);
+    assert!(!other_message.contains(other_native_id));
+
+    let conn = rusqlite::Connection::open(&index_path).unwrap();
+    assert_eq!(
+        conn.query_row(
+            "SELECT device_label FROM commit_devices WHERE commit_id = ?1",
+            [&other_device_commit],
+            |row| row.get::<_, String>(0),
+        )
+        .unwrap(),
+        other_device_label
+    );
+    conn.execute_batch("DROP TABLE commit_devices; DROP TABLE commit_device_meta;")
+        .unwrap();
+    drop(conn);
+
+    let doctor = project.rem_ok_with_env(&["doctor"], &test_env);
+    assert!(doctor.contains("device label:"), "{doctor}");
+    assert!(
+        doctor.contains("commit device cache schema missing or stale"),
+        "{doctor}"
+    );
+    let migrated = project.rem_ok_with_env(&["rebuild"], &test_env);
+    assert!(migrated.contains("commits=4"), "{migrated}");
+    assert!(migrated.contains("devices=2"), "{migrated}");
+    assert!(migrated.contains("undefined_commits=1"), "{migrated}");
+    assert_eq!(project.git_ok(&["rev-list", "--all"]), {
+        let mut expected = format!("{other_device_commit}\n{labeled_commit}\n");
+        expected.push_str(&history_before);
+        expected
+    });
+    assert_git_clean(&project);
+}
+
+#[test]
+fn unavailable_native_identity_uses_undefined_without_blocking_commits() {
+    let project = TempProject::new("undefined-device-label");
+    project.init_git_vault();
+    project.rem_ok_with_env(
+        &[
+            "init",
+            "--root",
+            path_str(&project.vault),
+            "--storage",
+            "git",
+        ],
+        &[("REM_TEST_MACHINE_ID", "0000-0000-0000-0000")],
+    );
+
+    let commit_message = project.git_ok(&["show", "-s", "--format=%B", "HEAD"]);
+    assert!(
+        commit_message
+            .lines()
+            .any(|line| line == "Rem-Device: UNDEFINED"),
+        "{commit_message}"
+    );
+    let conn = rusqlite::Connection::open(project.vault.join(".rem/cache/index.sqlite")).unwrap();
+    assert_eq!(
+        conn.query_row(
+            "SELECT device_label FROM commit_devices WHERE commit_id = ?1",
+            [project.head()],
+            |row| row.get::<_, String>(0),
+        )
+        .unwrap(),
+        "UNDEFINED"
+    );
+    drop(conn);
+
+    let doctor = project.rem_ok_with_env(
+        &["doctor"],
+        &[("REM_TEST_MACHINE_ID", "0000-0000-0000-0000")],
+    );
+    assert!(doctor.contains("device label is UNDEFINED"), "{doctor}");
+    assert!(
+        doctor.contains("commit device cache ready commits=1 devices=0 undefined=1"),
+        "{doctor}"
+    );
+    assert_git_clean(&project);
+}
+
+#[test]
+fn doctor_rejects_valid_looking_but_misattributed_device_cache_rows() {
+    let project = TempProject::new("device-cache-misattribution");
+    let test_env = [("REM_TEST_MACHINE_ID", "00112233445566778899aabbccddeeff")];
+    project.init_git_vault();
+    project.rem_ok_with_env(
+        &[
+            "init",
+            "--root",
+            path_str(&project.vault),
+            "--storage",
+            "git",
+        ],
+        &test_env,
+    );
+
+    let index_path = project.vault.join(".rem/cache/index.sqlite");
+    let conn = rusqlite::Connection::open(&index_path).unwrap();
+    conn.execute(
+        "UPDATE commit_devices SET device_label = ?1 WHERE commit_id = ?2",
+        ["windows-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", &project.head()],
+    )
+    .unwrap();
+    drop(conn);
+
+    let doctor = project.rem_ok_with_env(&["doctor"], &test_env);
+    assert!(
+        !doctor.contains("commit device cache ready"),
+        "tampered cache was reported ready: {doctor}"
+    );
+    assert!(
+        doctor.contains("does not match reachable Git history"),
+        "doctor did not explain the derived-cache mismatch: {doctor}"
+    );
+
+    project.rem_ok_with_env(&["rebuild"], &test_env);
+    let conn = rusqlite::Connection::open(&index_path).unwrap();
+    conn.execute("DELETE FROM commit_devices", []).unwrap();
+    drop(conn);
+    let missing = project.rem_ok_with_env(&["doctor"], &test_env);
+    assert!(
+        missing.contains("does not match reachable Git history"),
+        "missing row was not detected: {missing}"
+    );
+
+    project.rem_ok_with_env(&["rebuild"], &test_env);
+    let conn = rusqlite::Connection::open(&index_path).unwrap();
+    conn.execute(
+        "INSERT INTO commit_devices (commit_id, device_label) VALUES (?1, 'UNDEFINED')",
+        ["f".repeat(40)],
+    )
+    .unwrap();
+    drop(conn);
+    let extra = project.rem_ok_with_env(&["doctor"], &test_env);
+    assert!(
+        extra.contains("does not match reachable Git history"),
+        "extra row was not detected: {extra}"
+    );
+
+    project.rem_ok_with_env(&["rebuild"], &test_env);
+    let conn = rusqlite::Connection::open(&index_path).unwrap();
+    conn.execute(
+        "UPDATE commit_devices SET commit_id = 'invalid-object-id'",
+        [],
+    )
+    .unwrap();
+    drop(conn);
+    let invalid_id = project.rem_ok_with_env(&["doctor"], &test_env);
+    assert!(
+        invalid_id.contains("invalid id"),
+        "invalid object id was not detected: {invalid_id}"
+    );
+
+    project.rem_ok_with_env(&["rebuild"], &test_env);
+    let conn = rusqlite::Connection::open(&index_path).unwrap();
+    conn.execute("UPDATE commit_devices SET device_label = 'UNDEFINED '", [])
+        .unwrap();
+    drop(conn);
+    let invalid_label = project.rem_ok_with_env(&["doctor"], &test_env);
+    assert!(
+        invalid_label.contains("invalid label"),
+        "invalid device label was not detected: {invalid_label}"
+    );
+
+    project.rem_ok_with_env(&["rebuild"], &test_env);
+    let conn = rusqlite::Connection::open(&index_path).unwrap();
+    conn.execute("UPDATE commit_device_meta SET schema_version = 99", [])
+        .unwrap();
+    drop(conn);
+    let stale_schema = project.rem_ok_with_env(&["doctor"], &test_env);
+    assert!(
+        stale_schema.contains("schema missing or stale"),
+        "unknown schema version was not detected: {stale_schema}"
+    );
+
+    project.rem_ok_with_env(&["rebuild"], &test_env);
+    let repaired = project.rem_ok_with_env(&["doctor"], &test_env);
+    assert!(
+        repaired.contains("commit device cache ready commits=1 devices=1 undefined=0"),
+        "{repaired}"
+    );
+    assert_git_clean(&project);
+}
+
+#[cfg(unix)]
+#[test]
+fn commit_message_hook_cannot_create_a_git_sqlite_device_attribution_split_brain() {
+    let project = TempProject::new("device-trailer-hook-split-brain");
+    let test_env = [("REM_TEST_MACHINE_ID", "00112233445566778899aabbccddeeff")];
+    project.init_git_vault();
+    project.rem_ok_with_env(
+        &[
+            "init",
+            "--root",
+            path_str(&project.vault),
+            "--storage",
+            "git",
+        ],
+        &test_env,
+    );
+    let head_before = project.head();
+    let index_path = project.vault.join(".rem/cache/index.sqlite");
+    let index_before = fs::read(&index_path).unwrap();
+
+    let hook = project.vault.join(".git/hooks/commit-msg");
+    fs::write(
+        &hook,
+        "#!/bin/sh\nsed '/^$/d' \"$1\" > \"$1.rem-device\" || exit 1\nmv \"$1.rem-device\" \"$1\"\n",
+    )
+    .unwrap();
+    let mut permissions = fs::metadata(&hook).unwrap().permissions();
+    permissions.set_mode(0o755);
+    fs::set_permissions(&hook, permissions).unwrap();
+
+    let output = project.rem_with_env(
+        &[
+            "add",
+            "--short",
+            "# Hook attack\nadversarial-device-hook-token",
+        ],
+        &test_env,
+        &[],
+    );
+    assert!(
+        !output.status.success(),
+        "hook-created non-trailer message unexpectedly committed"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("Git hooks changed the commit or commit topology"),
+        "unexpected error: {stderr}"
+    );
+    assert_eq!(project.head(), head_before);
+    assert_eq!(fs::read(&index_path).unwrap(), index_before);
+    assert!(
+        !project
+            .git_ok(&["log", "--all", "-p"])
+            .contains("adversarial-device-hook-token")
     );
     assert_git_clean(&project);
 }

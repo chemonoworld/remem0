@@ -6,6 +6,9 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
+
 static PROJECT_NONCE: AtomicU64 = AtomicU64::new(0);
 
 struct TempProject {
@@ -281,12 +284,22 @@ fn critical_direct_mutations_require_command_and_exact_id() {
     project.assert_clean();
 
     let edit_id = project.add_memory("CriticalEditOriginal", true);
-    project.rem_ok(&[
-        "config",
-        "set",
-        "editor",
-        "sed -i s/CriticalEditOriginal/CriticalEditApproved/g",
-    ]);
+    #[cfg(unix)]
+    let editor_command = {
+        let editor = project.root.join("portable-test-editor.sh");
+        fs::write(
+            &editor,
+            "#!/bin/sh\nsed 's/CriticalEditOriginal/CriticalEditApproved/g' \"$1\" > \"$1.rem-edit\" || exit 1\nmv \"$1.rem-edit\" \"$1\"\n",
+        )
+        .unwrap();
+        let mut permissions = fs::metadata(&editor).unwrap().permissions();
+        permissions.set_mode(0o755);
+        fs::set_permissions(&editor, permissions).unwrap();
+        editor.display().to_string()
+    };
+    #[cfg(not(unix))]
+    let editor_command = "sed -i s/CriticalEditOriginal/CriticalEditApproved/g".to_string();
+    project.rem_ok(&["config", "set", "editor", &editor_command]);
     assert_critical_rejections(&project, &edit_id, "edit", "update", |approval| {
         with_approval("edit", approval, &[&edit_id])
     });

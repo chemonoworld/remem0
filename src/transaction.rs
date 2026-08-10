@@ -3,15 +3,18 @@ use std::{
     fs,
     io::{self, IsTerminal, Write},
     path::{Component, Path, PathBuf},
-    process::{Command, Output},
+    process::Output,
     time::{SystemTime, UNIX_EPOCH},
 };
+
+#[cfg(test)]
+use std::process::Command;
 
 use color_eyre::eyre::{Result, WrapErr, eyre};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    index,
+    device, git_command, git_history, index,
     output::{self, Tone},
     workspace::{self, Workspace},
 };
@@ -60,6 +63,8 @@ enum TransactionPhase {
 struct TransactionJournal {
     version: u32,
     transaction_id: String,
+    #[serde(default)]
+    device_label: Option<String>,
     phase: TransactionPhase,
     head_before: Option<String>,
     symbolic_head_before: Option<String>,
@@ -312,13 +317,7 @@ pub fn rebuild_index(workspace: &Workspace) -> Result<index::RebuildReport> {
                 details
             ));
         }
-        fs::rename(&temp_path, workspace.index_path()).wrap_err_with(|| {
-            format!(
-                "failed to replace {} with {}",
-                workspace.index_path().display(),
-                temp_path.display()
-            )
-        })?;
+        index::publish_rebuilt_index(&temp_path, &workspace.index_path())?;
         Ok(index::RebuildReport {
             index_path: workspace.index_path().display().to_string(),
             ..report
@@ -585,6 +584,14 @@ fn validate_recovery_journal(
         ));
     }
     validate_transaction_id(&journal.transaction_id)?;
+    if let Some(device_label) = journal.device_label.as_deref()
+        && !device::is_valid_label(device_label)
+    {
+        return Err(eyre!(
+            "transaction {} contains an invalid device label",
+            journal.transaction_id
+        ));
+    }
     let directory_id = tx_dir
         .file_name()
         .and_then(|name| name.to_str())
@@ -866,6 +873,11 @@ fn is_exact_transaction_commit(
     if !message.lines().any(|line| line.trim() == expected_trailer) {
         return Ok(false);
     }
+    if let Some(device_label) = journal.device_label.as_deref()
+        && !git_history::commit_has_exact_device_trailer(root, commit_id, device_label)?
+    {
+        return Ok(false);
+    }
     let parents = git_stdout(root, &["rev-list", "--parents", "-n", "1", commit_id])?;
     let fields = parents.split_whitespace().collect::<Vec<_>>();
     if fields.first().copied() != Some(commit_id) {
@@ -943,13 +955,7 @@ fn rebuild_index_for_recovery(workspace: &Workspace) -> Result<()> {
                 details
             ));
         }
-        fs::rename(&temp_path, workspace.index_path()).wrap_err_with(|| {
-            format!(
-                "failed to replace {} with recovery index {}",
-                workspace.index_path().display(),
-                temp_path.display()
-            )
-        })?;
+        index::publish_rebuilt_index(&temp_path, &workspace.index_path())?;
         Ok(())
     })();
     if result.is_err() {
@@ -1353,6 +1359,7 @@ impl Transaction {
             let journal = TransactionJournal {
                 version: JOURNAL_VERSION,
                 transaction_id: id.clone(),
+                device_label: Some(device::current_label()),
                 phase: TransactionPhase::Prepared,
                 head_before: head_before.clone(),
                 symbolic_head_before: symbolic_head_before.clone(),
@@ -1431,13 +1438,7 @@ impl Transaction {
             ));
         }
 
-        fs::rename(&temp_path, self.workspace.index_path()).wrap_err_with(|| {
-            format!(
-                "failed to replace {} with {}",
-                self.workspace.index_path().display(),
-                temp_path.display()
-            )
-        })?;
+        index::publish_rebuilt_index(&temp_path, &self.workspace.index_path())?;
         self.temp_index = None;
         self.set_phase(TransactionPhase::Indexed, None)?;
         crash_at_failpoint("after-index");
@@ -1482,7 +1483,16 @@ impl Transaction {
         self.journal.expected_tree = Some(expected_tree);
         persist_journal(&self.tx_dir, &self.journal)?;
 
-        let trailer = format!("{TRANSACTION_TRAILER}: {}", self.id);
+        let device_label = self
+            .journal
+            .device_label
+            .as_deref()
+            .ok_or_else(|| eyre!("new transaction is missing its device label"))?;
+        let trailers = format!(
+            "{TRANSACTION_TRAILER}: {}\n{}: {device_label}",
+            self.id,
+            git_history::DEVICE_TRAILER
+        );
         let output = git_output(
             self.workspace.root(),
             &[
@@ -1494,7 +1504,7 @@ impl Transaction {
                 "-m",
                 message,
                 "-m",
-                &trailer,
+                &trailers,
             ],
         )?;
         let head_after = current_head(self.workspace.root())?;
@@ -1527,6 +1537,7 @@ impl Transaction {
             ));
         }
 
+        git_history::record_commit(&self.workspace.index_path(), &full_commit_id, device_label)?;
         let commit_id = git_stdout(self.workspace.root(), &["rev-parse", "--short", "HEAD"])?
             .trim()
             .to_string();
@@ -2318,9 +2329,7 @@ fn git_checked(root: &Path, args: &[&str], label: &str) -> Result<()> {
 }
 
 fn git_output(root: &Path, args: &[&str]) -> Result<Output> {
-    Command::new("git")
-        .arg("-C")
-        .arg(root)
+    git_command::in_repository(root)
         .args(args)
         .output()
         .wrap_err_with(|| format!("failed to run git {}", args.join(" ")))
@@ -2536,6 +2545,41 @@ mod tests {
         );
     }
 
+    fn git_test_commit_tree(root: &Path, tree: &str, parent: &str, message: &str) -> String {
+        let mut child = Command::new("git")
+            .arg("-C")
+            .arg(root)
+            .args([
+                "-c",
+                "user.name=rem-test",
+                "-c",
+                "user.email=rem-test@example.invalid",
+                "commit-tree",
+                tree,
+                "-p",
+                parent,
+            ])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(message.as_bytes())
+            .unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(
+            output.status.success(),
+            "git commit-tree failed: {}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap().trim().to_string()
+    }
+
     #[test]
     fn validates_github_and_gitlab_remotes() {
         assert!(is_github_or_gitlab_remote(
@@ -2637,6 +2681,7 @@ mod tests {
         let journal = TransactionJournal {
             version: JOURNAL_VERSION,
             transaction_id: "tx-123-456".to_string(),
+            device_label: Some("linux-00112233445566778899aabbccddeeff".to_string()),
             phase: TransactionPhase::Mutated,
             head_before: Some("a".repeat(40)),
             symbolic_head_before: Some("refs/heads/main".to_string()),
@@ -2650,6 +2695,18 @@ mod tests {
         let raw = toml::to_string_pretty(&journal).unwrap();
         assert_eq!(toml::from_str::<TransactionJournal>(&raw).unwrap(), journal);
         assert!(toml::from_str::<TransactionJournal>(&format!("{raw}\nunknown = true\n")).is_err());
+
+        let legacy = raw
+            .lines()
+            .filter(|line| !line.starts_with("device_label ="))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_eq!(
+            toml::from_str::<TransactionJournal>(&legacy)
+                .unwrap()
+                .device_label,
+            None
+        );
     }
 
     #[test]
@@ -2696,6 +2753,27 @@ mod tests {
     }
 
     #[test]
+    fn recovery_rejects_a_tampered_device_label_before_mutating_repository_state() {
+        let repository = TestRepository::new("recover-tampered-device-label");
+        let head_before = current_head(&repository.root).unwrap();
+        let mut tx = Transaction::begin(&repository.workspace, TransactionOptions::default())
+            .expect("begin transaction");
+        let tx_dir = tx.tx_dir.clone();
+        tx.set_phase(TransactionPhase::Mutated, None).unwrap();
+        let mut journal = load_journal(&tx_dir).unwrap();
+        journal.device_label =
+            Some("linux-00112233445566778899aabbccddeeff\nRem-Device: UNDEFINED".to_string());
+        persist_journal(&tx_dir, &journal).unwrap();
+        drop(tx);
+
+        let error = recover(&repository.workspace).unwrap_err();
+        assert!(error.to_string().contains("invalid device label"));
+        assert_eq!(current_head(&repository.root).unwrap(), head_before);
+        assert!(tx_dir.join(JOURNAL_FILE).is_file());
+        assert!(git_status(&repository.root).unwrap().is_empty());
+    }
+
+    #[test]
     fn recovery_completes_only_the_exact_committed_transaction() {
         let repository = TestRepository::new("recover-complete");
         let mut tx = Transaction::begin(&repository.workspace, TransactionOptions::default())
@@ -2725,6 +2803,84 @@ mod tests {
     }
 
     #[test]
+    fn exact_commit_validation_uses_git_trailer_semantics_and_binds_device_label() {
+        let repository = TestRepository::new("recover-device-trailer-semantics");
+        let mut tx = Transaction::begin(&repository.workspace, TransactionOptions::default())
+            .expect("begin transaction");
+        fs::write(
+            repository.root.join("committed.md"),
+            "committed transaction\n",
+        )
+        .unwrap();
+        tx.set_phase(TransactionPhase::Mutated, None).unwrap();
+        let report = tx.reindex_strict().unwrap();
+        tx.git_commit("test: exact device trailer", report.indexed)
+            .unwrap();
+
+        let journal = tx.journal.clone();
+        let tree = journal.expected_tree.as_deref().unwrap();
+        let parent = journal.head_before.as_deref().unwrap();
+        let device = journal.device_label.as_deref().unwrap();
+        let transaction = &journal.transaction_id;
+
+        let canonical = git_test_commit_tree(
+            &repository.root,
+            tree,
+            parent,
+            &format!("replacement\n\nRem-Transaction: {transaction}\nRem-Device: {device}\n"),
+        );
+        assert!(is_exact_transaction_commit(&repository.root, &journal, &canonical).unwrap());
+
+        let no_separator = git_test_commit_tree(
+            &repository.root,
+            tree,
+            parent,
+            &format!("replacement\nRem-Transaction: {transaction}\nRem-Device: {device}\n"),
+        );
+        assert!(
+            !is_exact_transaction_commit(&repository.root, &journal, &no_separator).unwrap(),
+            "Git does not recognize an unseparated block as trailers"
+        );
+
+        let duplicate = git_test_commit_tree(
+            &repository.root,
+            tree,
+            parent,
+            &format!(
+                "replacement\n\nRem-Transaction: {transaction}\nRem-Device: {device}\nRem-Device: {device}\n"
+            ),
+        );
+        assert!(!is_exact_transaction_commit(&repository.root, &journal, &duplicate).unwrap());
+
+        let wrong_device = git_test_commit_tree(
+            &repository.root,
+            tree,
+            parent,
+            &format!(
+                "replacement\n\nRem-Transaction: {transaction}\nRem-Device: windows-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n"
+            ),
+        );
+        assert!(!is_exact_transaction_commit(&repository.root, &journal, &wrong_device).unwrap());
+
+        let missing_device = git_test_commit_tree(
+            &repository.root,
+            tree,
+            parent,
+            &format!("replacement\n\nRem-Transaction: {transaction}\n"),
+        );
+        assert!(!is_exact_transaction_commit(&repository.root, &journal, &missing_device).unwrap());
+
+        let mut legacy_journal = journal.clone();
+        legacy_journal.device_label = None;
+        assert!(
+            is_exact_transaction_commit(&repository.root, &legacy_journal, &missing_device)
+                .unwrap(),
+            "pre-0.4.1 journals remain recoverable without a device trailer"
+        );
+        tx.finish().unwrap();
+    }
+
+    #[test]
     fn recovery_refuses_a_live_transaction_owner() {
         let repository = TestRepository::new("recover-live-owner");
         let mut tx = Transaction::begin(&repository.workspace, TransactionOptions::default())
@@ -2733,7 +2889,10 @@ mod tests {
         tx.set_phase(TransactionPhase::Mutated, None).unwrap();
 
         let error = recover(&repository.workspace).unwrap_err();
+        #[cfg(target_os = "linux")]
         assert!(error.to_string().contains("still active"));
+        #[cfg(not(target_os = "linux"))]
+        assert!(error.to_string().contains("cannot prove"));
         assert!(tx.tx_dir.is_dir());
         tx.rollback().unwrap();
     }

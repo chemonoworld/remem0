@@ -2,8 +2,11 @@ mod cli;
 mod config;
 mod conflict;
 mod conflict_batch;
+mod device;
 mod doctor;
 mod frontmatter;
+mod git_command;
+mod git_history;
 mod index;
 mod memory;
 mod output;
@@ -456,7 +459,7 @@ fn run() -> Result<()> {
             output::line(output::action(
                 "rebuilt",
                 format!(
-                    "{} {} {} {} {} {} {} {} {}",
+                    "{} {} {} {} {} {} {} {} {} {} {} {}",
                     output::paint(&report.index_path, Tone::Path),
                     output::key_value("indexed", report.indexed, Tone::Number),
                     output::key_value("diagnostics", report.diagnostics, Tone::Number),
@@ -469,7 +472,10 @@ fn run() -> Result<()> {
                         Tone::Number
                     ),
                     output::key_value("vector_documents", report.vector_documents, Tone::Number),
-                    output::key_value("vector_terms", report.vector_terms, Tone::Number)
+                    output::key_value("vector_terms", report.vector_terms, Tone::Number),
+                    output::key_value("commits", report.commits, Tone::Number),
+                    output::key_value("devices", report.devices, Tone::Number),
+                    output::key_value("undefined_commits", report.undefined_commits, Tone::Number)
                 ),
                 Tone::Success,
             ));
@@ -1920,9 +1926,7 @@ fn validate_external_critical_approvals(workspace: &Workspace, approvals: &[Stri
                 }
             }
 
-            let shown = ProcessCommand::new("git")
-                .arg("-C")
-                .arg(workspace.root())
+            let shown = git_command::in_repository(workspace.root())
                 .args(["show", &format!("HEAD:{relative}")])
                 .output()?;
             if shown.status.success() {

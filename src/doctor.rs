@@ -4,8 +4,8 @@ use color_eyre::eyre::Result;
 use rusqlite::OpenFlags;
 
 use crate::{
-    config::StorageMode, conflict, index, search, semantic, transaction, vector,
-    workspace::Workspace,
+    config::StorageMode, conflict, device, git_history, index, search, semantic, transaction,
+    vector, workspace::Workspace,
 };
 
 #[derive(Clone, Debug)]
@@ -31,6 +31,15 @@ impl fmt::Display for DoctorLevel {
 
 pub fn run(workspace: &Workspace, _storage: StorageMode) -> Result<Vec<DoctorFinding>> {
     let mut findings = Vec::new();
+    let device_label = device::current_label();
+    if device_label == device::UNDEFINED_LABEL {
+        findings.push(warn(
+            "device label is UNDEFINED; the native machine identity is unavailable or invalid"
+                .to_string(),
+        ));
+    } else {
+        findings.push(ok(format!("device label: {device_label}")));
+    }
     check_dir(&mut findings, workspace.root(), "vault root");
     check_dir(&mut findings, &workspace.short_dir(), "memories/short");
     check_dir(&mut findings, &workspace.long_dir(), "memories/long");
@@ -108,6 +117,18 @@ pub fn run(workspace: &Workspace, _storage: StorageMode) -> Result<Vec<DoctorFin
             )),
             Err(err) => findings.push(warn(format!(
                 "semantic conflict cache is unreadable; run `rem rebuild`: {err}"
+            ))),
+        }
+        match git_history::inspect_workspace(workspace) {
+            Ok(Some(info)) => findings.push(ok(format!(
+                "commit device cache ready commits={} devices={} undefined={}",
+                info.commits, info.devices, info.undefined_commits
+            ))),
+            Ok(None) => findings.push(warn(
+                "commit device cache schema missing or stale; run `rem rebuild`".to_string(),
+            )),
+            Err(err) => findings.push(warn(format!(
+                "commit device cache is unreadable; run `rem rebuild`: {err}"
             ))),
         }
     } else {

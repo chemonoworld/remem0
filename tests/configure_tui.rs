@@ -147,6 +147,12 @@ expect eof
                memory_path TEXT NOT NULL,
                memory_title TEXT NOT NULL,
                excerpt TEXT NOT NULL,
+               memory_type TEXT NOT NULL,
+               memory_kind TEXT NOT NULL,
+               tags TEXT NOT NULL,
+               body_hash TEXT NOT NULL,
+               source TEXT,
+               source_id TEXT,
                fact_id TEXT,
                object_id TEXT,
                object_value TEXT,
@@ -166,10 +172,17 @@ expect eof
                 'evidence-0000000000000000', NULL, NULL, NULL, NULL,
                 'user', NULL, NULL, NULL, 2);
              INSERT INTO semantic_conflict_members
-               (conflict_id, ordinal, memory_id, memory_path, memory_title, excerpt)
+               (conflict_id, ordinal, memory_id, memory_path, memory_title, excerpt,
+                memory_type, memory_kind, tags, body_hash, source, source_id)
              VALUES
-               ('conflict-header-id', 0, 'memory-a', '/vault/a.md', 'A', 'same'),
-               ('conflict-header-id', 1, 'memory-b', '/vault/b.md', 'B', 'same');",
+               ('conflict-header-id', 0, 'memory-a', '/vault/a.md', 'A', 'same',
+                'short', 'note', '0;',
+                'body-sha256-0000000000000000000000000000000000000000000000000000000000000000',
+                NULL, NULL),
+               ('conflict-header-id', 1, 'memory-b', '/vault/b.md', 'B', 'same',
+                'short', 'note', '0;',
+                'body-sha256-1111111111111111111111111111111111111111111111111111111111111111',
+                NULL, NULL);",
         )
         .unwrap();
     }
