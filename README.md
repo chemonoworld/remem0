@@ -74,29 +74,36 @@ discard them first. Restore approval is bound to the exact command and target.
 
 ## Local Installation
 
-Install the `rem` binary plus the shared `rem-memory` skill for Claude Code and
-Codex with:
+Install the `rem` binary first:
 
 ```sh
-./scripts/install.sh
+./scripts/install-local.sh
 ```
 
-The installer deploys to `$HOME/.cargo/bin/rem`,
-`${CLAUDE_CONFIG_DIR:-$HOME/.claude}/skills/rem-memory`, and
-`${CODEX_HOME:-$HOME/.codex}/skills/rem-memory`. Existing different skill
-content is preserved unless `--force` is explicitly supplied.
-
-Install one component when needed:
+The repository packages one shared `rem-memory` skill as a native Claude Code
+and Codex plugin. Register this checkout as the `remem0` marketplace, then
+install the plugin in each client:
 
 ```sh
-./scripts/install-local.sh          # binary only
-./scripts/install-claude-skill.sh   # Claude Code skill only
-./scripts/install-codex-skill.sh    # Codex skill only
+codex plugin marketplace add "$(pwd)"
+codex plugin add rem-memory@remem0
+
+claude plugin marketplace add "$(pwd)" --scope user
+claude plugin install rem-memory@remem0 --scope user
 ```
 
-The Cargo binary directory must be on `PATH`. See
-[Local Deployment](docs/local-deployment.md) for dry-run, update, verification,
-PATH, and uninstall instructions.
+OpenCode consumes the same Agent Skill directly from its global skill path:
+
+```sh
+./scripts/install-opencode-skill.sh
+```
+
+For a standalone copy-based installation in all three clients, use
+`./scripts/install.sh`; it installs the binary and copies the canonical skill
+to each client's skill directory. Existing different skill content is
+preserved unless `--force` is explicitly supplied. The Cargo binary directory
+must be on `PATH`. See [Local Deployment](docs/local-deployment.md) for update,
+verification, configuration overrides, and uninstall instructions.
 
 ## Commands
 
@@ -427,6 +434,7 @@ cargo check --all-targets --locked --offline
 cargo clippy --all-targets --locked --offline -- -D warnings
 cargo test --all-targets --locked --offline -- --test-threads=1
 bash tests/install.sh
+bash tests/plugin.sh
 ```
 
 On Unix hosts with `expect` or util-linux `script` installed, `cargo test` also

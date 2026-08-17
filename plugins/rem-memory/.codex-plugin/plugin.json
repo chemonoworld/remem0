@@ -1,0 +1,27 @@
+{
+  "name": "rem-memory",
+  "version": "0.4.1",
+  "description": "Safely inspect and manage local-first, Git-backed REM memory vaults.",
+  "author": {
+    "name": "chemonoworld",
+    "url": "https://github.com/chemonoworld"
+  },
+  "homepage": "https://github.com/chemonoworld/remem0#readme",
+  "repository": "https://github.com/chemonoworld/remem0",
+  "keywords": ["memory", "markdown", "git", "second-brain", "rem"],
+  "skills": "./skills/",
+  "interface": {
+    "displayName": "REM Memory",
+    "shortDescription": "Safely manage REM memory vaults.",
+    "longDescription": "Inspect, search, diagnose, and safely mutate local-first REM memory vaults through the rem CLI transaction boundary.",
+    "developerName": "chemonoworld",
+    "category": "Productivity",
+    "capabilities": ["Read", "Write"],
+    "websiteURL": "https://github.com/chemonoworld/remem0",
+    "defaultPrompt": [
+      "Inspect the active REM vault and summarize its health.",
+      "Search my REM memory for relevant prior decisions.",
+      "Safely record this decision in my REM vault."
+    ]
+  }
+}

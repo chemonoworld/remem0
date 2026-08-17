@@ -4,26 +4,28 @@ set -eu
 program_name=${0##*/}
 repo_root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 skill_name=rem-memory
-skill_source=$repo_root/skills/$skill_name
+skill_source=$repo_root/plugins/$skill_name/skills/$skill_name
 
 usage() {
   cat <<EOF
 Usage: $program_name [OPTIONS]
 
-Install the rem binary and the rem-memory skill for Claude Code and Codex.
+Install the rem binary and the rem-memory skill for Claude Code, Codex, and OpenCode.
 
 Options:
   --force        replace a different existing rem-memory skill
   --dry-run      validate and print the installation plan without writing
   --binary-only  install only the rem binary
-  --skills-only  install both agent skills without the binary
+  --skills-only  install all three agent skills without the binary
   --claude-only  install only the Claude Code skill
   --codex-only   install only the Codex skill
+  --opencode-only install only the OpenCode skill
   -h, --help     show this help
 
 Target overrides:
   CLAUDE_CONFIG_DIR  defaults to \$HOME/.claude
   CODEX_HOME         defaults to \$HOME/.codex
+  OPENCODE_CONFIG_DIR defaults to \${XDG_CONFIG_HOME:-\$HOME/.config}/opencode
 EOF
 }
 
@@ -114,7 +116,7 @@ while [ "$#" -gt 0 ]; do
     --dry-run)
       dry_run=1
       ;;
-    --binary-only|--skills-only|--claude-only|--codex-only)
+    --binary-only|--skills-only|--claude-only|--codex-only|--opencode-only)
       [ "$selection_seen" -eq 0 ] || die "choose only one component-selection option"
       selection_seen=1
       selection=${1#--}
@@ -133,11 +135,13 @@ done
 install_binary=0
 install_claude=0
 install_codex=0
+install_opencode=0
 case "$selection" in
   all)
     install_binary=1
     install_claude=1
     install_codex=1
+    install_opencode=1
     ;;
   binary-only)
     install_binary=1
@@ -145,6 +149,7 @@ case "$selection" in
   skills-only)
     install_claude=1
     install_codex=1
+    install_opencode=1
     ;;
   claude-only)
     install_claude=1
@@ -152,9 +157,13 @@ case "$selection" in
   codex-only)
     install_codex=1
     ;;
+  opencode-only)
+    install_opencode=1
+    ;;
 esac
 
-if [ "$install_claude" -eq 1 ] || [ "$install_codex" -eq 1 ]; then
+if [ "$install_claude" -eq 1 ] || [ "$install_codex" -eq 1 ] ||
+  [ "$install_opencode" -eq 1 ]; then
   [ -d "$skill_source" ] || die "skill source is missing: $skill_source"
   [ ! -L "$skill_source" ] || die "skill source must not be a symlink: $skill_source"
   [ -f "$skill_source/SKILL.md" ] || die "skill source has no SKILL.md"
@@ -185,6 +194,18 @@ if [ "$install_codex" -eq 1 ]; then
     codex_config_root=$user_home/.codex
   fi
   codex_skills_root=$codex_config_root/skills
+fi
+
+if [ "$install_opencode" -eq 1 ]; then
+  if [ -n "${OPENCODE_CONFIG_DIR:-}" ]; then
+    opencode_config_root=$OPENCODE_CONFIG_DIR
+  elif [ -n "${XDG_CONFIG_HOME:-}" ]; then
+    opencode_config_root=$XDG_CONFIG_HOME/opencode
+  else
+    [ -n "$user_home" ] || die "HOME, XDG_CONFIG_HOME, or OPENCODE_CONFIG_DIR is required"
+    opencode_config_root=$user_home/.config/opencode
+  fi
+  opencode_skills_root=$opencode_config_root/skills
 fi
 
 require_safe_root() {
@@ -400,6 +421,10 @@ if [ "$install_codex" -eq 1 ]; then
   codex_skills_root=$(canonicalize_directory_path \
     "$codex_skills_root" "Codex skills directory")
 fi
+if [ "$install_opencode" -eq 1 ]; then
+  opencode_skills_root=$(canonicalize_directory_path \
+    "$opencode_skills_root" "OpenCode skills directory")
+fi
 
 if [ "$install_claude" -eq 1 ]; then
   preflight_skill "$claude_skills_root" "Claude Code"
@@ -407,12 +432,29 @@ fi
 if [ "$install_codex" -eq 1 ]; then
   preflight_skill "$codex_skills_root" "Codex"
 fi
+if [ "$install_opencode" -eq 1 ]; then
+  preflight_skill "$opencode_skills_root" "OpenCode"
+fi
 
 if [ "$install_claude" -eq 1 ] && [ "$install_codex" -eq 1 ]; then
   claude_skill_destination=$claude_skills_root/$skill_name
   codex_skill_destination=$codex_skills_root/$skill_name
   if paths_overlap "$claude_skill_destination" "$codex_skill_destination"; then
     die "Claude Code and Codex skill destinations must not overlap"
+  fi
+fi
+if [ "$install_claude" -eq 1 ] && [ "$install_opencode" -eq 1 ]; then
+  claude_skill_destination=$claude_skills_root/$skill_name
+  opencode_skill_destination=$opencode_skills_root/$skill_name
+  if paths_overlap "$claude_skill_destination" "$opencode_skill_destination"; then
+    die "Claude Code and OpenCode skill destinations must not overlap"
+  fi
+fi
+if [ "$install_codex" -eq 1 ] && [ "$install_opencode" -eq 1 ]; then
+  codex_skill_destination=$codex_skills_root/$skill_name
+  opencode_skill_destination=$opencode_skills_root/$skill_name
+  if paths_overlap "$codex_skill_destination" "$opencode_skill_destination"; then
+    die "Codex and OpenCode skill destinations must not overlap"
   fi
 fi
 
@@ -425,6 +467,9 @@ if [ "$dry_run" -eq 1 ]; then
   fi
   if [ "$install_codex" -eq 1 ]; then
     echo "Codex skill: $codex_skills_root/$skill_name"
+  fi
+  if [ "$install_opencode" -eq 1 ]; then
+    echo "OpenCode skill: $opencode_skills_root/$skill_name"
   fi
   exit 0
 fi
@@ -531,6 +576,9 @@ if [ "$install_claude" -eq 1 ]; then
 fi
 if [ "$install_codex" -eq 1 ]; then
   install_skill "$codex_skills_root" "Codex"
+fi
+if [ "$install_opencode" -eq 1 ]; then
+  install_skill "$opencode_skills_root" "OpenCode"
 fi
 
 echo "rem installation complete"

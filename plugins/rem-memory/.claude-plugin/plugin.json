@@ -1,0 +1,10 @@
+{
+  "name": "rem-memory",
+  "version": "0.4.1",
+  "description": "Safely inspect and manage local-first, Git-backed REM memory vaults.",
+  "author": {
+    "name": "chemonoworld"
+  },
+  "homepage": "https://github.com/chemonoworld/remem0",
+  "repository": "https://github.com/chemonoworld/remem0"
+}
