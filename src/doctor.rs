@@ -31,6 +31,12 @@ impl fmt::Display for DoctorLevel {
 
 pub fn run(workspace: &Workspace, _storage: StorageMode) -> Result<Vec<DoctorFinding>> {
     let mut findings = Vec::new();
+    match transaction::git_version() {
+        Ok(version) => findings.push(ok(format!(
+            "Git version supports controlled hooks: {version}"
+        ))),
+        Err(err) => findings.push(warn(format!("Git version is unsupported: {err}"))),
+    }
     let device_label = device::current_label();
     if device_label == device::UNDEFINED_LABEL {
         findings.push(warn(
@@ -46,6 +52,16 @@ pub fn run(workspace: &Workspace, _storage: StorageMode) -> Result<Vec<DoctorFin
     check_dir(&mut findings, &workspace.policies_dir(), "policies");
     check_dir(&mut findings, &workspace.archive_dir(), "archive");
     check_dir(&mut findings, &workspace.cache_dir(), ".rem/cache");
+    check_dir(
+        &mut findings,
+        &workspace.recovery_conflicts_dir(),
+        ".rem/recovery-conflicts",
+    );
+    check_dir(
+        &mut findings,
+        &workspace.retained_quarantines_dir(),
+        ".rem/retained-quarantines",
+    );
 
     for policy in ["short.md", "long.md", "promote.md"] {
         let path = workspace.policies_dir().join(policy);
@@ -173,6 +189,44 @@ pub fn run(workspace: &Workspace, _storage: StorageMode) -> Result<Vec<DoctorFin
         ))),
     }
 
+    match transaction::recovery_conflict_artifacts(workspace) {
+        Ok(artifacts) if artifacts.is_empty() => {
+            findings.push(ok("no recovery conflict artifacts".to_string()));
+        }
+        Ok(artifacts) => {
+            for artifact in artifacts {
+                findings.push(warn(format!(
+                    "recovery conflict evidence requires manual resolution: {}",
+                    artifact.display()
+                )));
+            }
+        }
+        Err(err) => findings.push(warn(format!(
+            "recovery conflict evidence is unreadable or unsafe: {err}"
+        ))),
+    }
+
+    match transaction::retained_quarantine_summary(workspace) {
+        Ok(summary) if summary.entries == 0 => {
+            findings.push(ok("no permanently retained quarantine evidence".to_string()));
+        }
+        Ok(summary) if summary.drifted_entries == 0 => findings.push(ok(format!(
+            "permanently retained quarantine evidence: {} entr{} under {}; no automatic purge",
+            summary.entries,
+            if summary.entries == 1 { "y" } else { "ies" },
+            workspace.retained_quarantines_dir().display()
+        ))),
+        Ok(summary) => findings.push(warn(format!(
+            "permanently retained quarantine evidence changed after retention: {} of {} entries under {}; inspect only after all external writers stop; no automatic purge",
+            summary.drifted_entries,
+            summary.entries,
+            workspace.retained_quarantines_dir().display()
+        ))),
+        Err(err) => findings.push(warn(format!(
+            "retained quarantine evidence is unreadable or unsafe: {err}"
+        ))),
+    }
+
     Ok(findings)
 }
 
@@ -234,6 +288,30 @@ fn check_gitignore(findings: &mut Vec<DoctorFinding>, root: &Path) {
         findings.push(ok(".gitignore excludes .rem/tx/".to_string()));
     } else {
         findings.push(warn("Git-backed vault should ignore .rem/tx/".to_string()));
+    }
+
+    if raw.lines().any(|line| {
+        line.trim() == ".rem/recovery-conflicts/" || line.trim() == ".rem/recovery-conflicts"
+    }) {
+        findings.push(ok(
+            ".gitignore excludes .rem/recovery-conflicts/".to_string()
+        ));
+    } else {
+        findings.push(warn(
+            "Git-backed vault should ignore .rem/recovery-conflicts/".to_string(),
+        ));
+    }
+
+    if raw.lines().any(|line| {
+        line.trim() == ".rem/retained-quarantines/" || line.trim() == ".rem/retained-quarantines"
+    }) {
+        findings.push(ok(
+            ".gitignore excludes .rem/retained-quarantines/".to_string()
+        ));
+    } else {
+        findings.push(warn(
+            "Git-backed vault should ignore .rem/retained-quarantines/".to_string(),
+        ));
     }
 }
 

@@ -1,5 +1,7 @@
 #![cfg(unix)]
 
+mod support;
+
 use std::{
     collections::BTreeSet,
     fs,
@@ -9,6 +11,16 @@ use std::{
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
+
+use support::{
+    approval::{TestApprovalSigner, run_signer_process_if_requested},
+    pty::{PtyCommand, PtyProcess, PtyWaitedOutput},
+};
+
+#[test]
+fn approval_signer_process() {
+    run_signer_process_if_requested();
+}
 
 const HOOK_READY_ENV: &str = "REM_CONCURRENCY_HOOK_READY";
 const HOOK_RELEASE_ENV: &str = "REM_CONCURRENCY_HOOK_RELEASE";
@@ -121,6 +133,7 @@ impl TempProject {
             "--storage",
             "local",
         ]);
+        self.rem_ok_owned(TestApprovalSigner::ensure_in(&self.root).enroll_args());
         self.assert_clean_and_unlocked();
     }
 
@@ -153,6 +166,36 @@ impl TempProject {
         String::from_utf8(output.stdout).unwrap()
     }
 
+    fn approval_args(&self, args: &[&str]) -> Vec<String> {
+        let mut owned = args
+            .iter()
+            .map(|arg| (*arg).to_string())
+            .collect::<Vec<_>>();
+        owned.extend(TestApprovalSigner::ensure_in(&self.root).signing_args());
+        owned
+    }
+
+    fn rem_owned(&self, args: &[String]) -> Output {
+        let borrowed = args.iter().map(String::as_str).collect::<Vec<_>>();
+        self.rem(&borrowed)
+    }
+
+    fn rem_ok_owned(&self, args: Vec<String>) -> String {
+        let output = self.rem_owned(&args);
+        if !output.status.success() {
+            panic!(
+                "command failed: {args:?}\nstdout:\n{}\nstderr:\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        String::from_utf8(output.stdout).unwrap()
+    }
+
+    fn rem_with_approval(&self, args: &[&str]) -> Output {
+        self.rem_owned(&self.approval_args(args))
+    }
+
     fn spawn_blocked_rem(&self, args: &[&str], ready: &Path, release: &Path) -> Child {
         let mut command = self.rem_command(args);
         command
@@ -172,36 +215,36 @@ impl TempProject {
             .unwrap()
     }
 
+    fn spawn_blocked_rem_owned(&self, args: &[String], ready: &Path, release: &Path) -> Child {
+        let borrowed = args.iter().map(String::as_str).collect::<Vec<_>>();
+        self.spawn_blocked_rem(&borrowed, ready, release)
+    }
+
+    fn spawn_rem_owned(&self, args: &[String]) -> Child {
+        let borrowed = args.iter().map(String::as_str).collect::<Vec<_>>();
+        self.spawn_rem(&borrowed)
+    }
+
     fn review_command(
         &self,
         batch_id: &str,
         reviewer: &str,
         revisit: Option<&str>,
         hook: Option<(&Path, &Path)>,
-        transcript: Option<&Path>,
-    ) -> Command {
-        let shell_command = if revisit.is_some() {
-            "exec \"$REM_CONCURRENCY_BIN\" --color never conflict batch review \"$BATCH_ID\" --reviewer \"$REVIEWER\" --revisit \"$REVISIT\""
-        } else {
-            "exec \"$REM_CONCURRENCY_BIN\" --color never conflict batch review \"$BATCH_ID\" --reviewer \"$REVIEWER\""
-        };
-        let mut command = Command::new("script");
+    ) -> PtyCommand {
+        let mut command = PtyCommand::new(env!("CARGO_BIN_EXE_rem"));
         command
             .args([
-                "--quiet",
-                "--return",
-                "--echo",
+                "--color",
                 "never",
-                "--flush",
-                "--command",
-                shell_command,
+                "conflict",
+                "batch",
+                "review",
+                batch_id,
+                "--reviewer",
+                reviewer,
             ])
-            .arg(transcript.unwrap_or_else(|| Path::new("/dev/null")))
             .env("REM_HOME", &self.rem_home)
-            .env("REM_CONCURRENCY_BIN", env!("CARGO_BIN_EXE_rem"))
-            .env("BATCH_ID", batch_id)
-            .env("REVIEWER", reviewer)
-            .env("REVISIT", revisit.unwrap_or_default())
             .env_remove("REM_TEST_TRANSACTION_FAILPOINT")
             .env_remove(HOOK_READY_ENV)
             .env_remove(HOOK_RELEASE_ENV)
@@ -209,10 +252,11 @@ impl TempProject {
             .env_remove("CLICOLOR")
             .env_remove("CLICOLOR_FORCE")
             .env_remove("FORCE_COLOR")
-            .current_dir(&self.root)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+            .current_dir(&self.root);
+        if let Some(revisit) = revisit {
+            command.args(["--revisit", revisit]);
+        }
+        command.args(TestApprovalSigner::ensure_in(&self.root).signing_args());
         if let Some((ready, release)) = hook {
             command
                 .env(HOOK_READY_ENV, ready)
@@ -228,22 +272,23 @@ impl TempProject {
         revisit: Option<&str>,
         choice: &str,
         hook: Option<(&Path, &Path)>,
-    ) -> Child {
-        use std::io::Write;
-
-        let mut child = self
-            .review_command(batch_id, reviewer, revisit, hook, None)
-            .spawn()
-            .unwrap();
-        writeln!(child.stdin.as_mut().unwrap(), "{choice}").unwrap();
-        drop(child.stdin.take());
+    ) -> PtyProcess {
+        let mut child = PtyProcess::spawn(self.review_command(batch_id, reviewer, revisit, hook));
+        child.write_line(choice);
+        child.close_input();
         child
     }
 
-    fn spawn_waiting_review(&self, batch_id: &str, reviewer: &str, transcript: &Path) -> Child {
-        self.review_command(batch_id, reviewer, None, None, Some(transcript))
-            .spawn()
-            .unwrap()
+    fn spawn_waiting_review(
+        &self,
+        batch_id: &str,
+        reviewer: &str,
+        transcript: &Path,
+    ) -> PtyProcess {
+        PtyProcess::spawn_with_transcript(
+            self.review_command(batch_id, reviewer, None, None),
+            transcript,
+        )
     }
 
     fn review_ok(
@@ -253,7 +298,7 @@ impl TempProject {
         revisit: Option<&str>,
         choice: &str,
     ) -> String {
-        let waited = wait_for_process(
+        let waited = wait_for_pty_process(
             self.spawn_review(batch_id, reviewer, revisit, choice, None),
             Duration::from_secs(15),
         );
@@ -295,7 +340,7 @@ impl TempProject {
         let hook = self.vault.join(".git/hooks/pre-commit");
         fs::write(
             &hook,
-            "#!/bin/sh\nprintf 'hook-owned staged payload\\n' > hook-injected.md\ngit add -- hook-injected.md\nexit 0\n",
+            "#!/bin/sh\nprintf 'hook-owned staged payload\\n' > hook-injected.md\ngit add -- hook-injected.md\ngit write-tree > .git/rem-batch-staged-hook-tree\nexit 0\n",
         )
         .unwrap();
         let mut permissions = fs::metadata(&hook).unwrap().permissions();
@@ -648,11 +693,6 @@ fn conflicting_recommendation_process_loses_nothing_and_retries_as_next_revision
 
 #[test]
 fn competing_pty_human_writers_cannot_publish_partial_or_duplicate_revisions() {
-    if !pty_driver_is_available() {
-        eprintln!("skipping PTY concurrency test because util-linux script is not installed");
-        return;
-    }
-
     let fixture = DraftFixture::new("human-review-writers");
     fixture.project.install_blocking_pre_commit_hook();
     let ready = fixture.project.root.join("human-hook-ready");
@@ -678,9 +718,9 @@ fn competing_pty_human_writers_cannot_publish_partial_or_duplicate_revisions() {
         &format!("keep {}", fixture.first_memory_id),
         None,
     );
-    let second = wait_for_process(second, Duration::from_secs(10));
+    let second = wait_for_pty_process(second, Duration::from_secs(10));
     fs::write(&release, b"release\n").unwrap();
-    let first = wait_for_process(first, Duration::from_secs(15));
+    let first = wait_for_pty_process(first, Duration::from_secs(15));
 
     assert!(
         !first.timed_out,
@@ -760,11 +800,6 @@ fn competing_pty_human_writers_cannot_publish_partial_or_duplicate_revisions() {
 
 #[test]
 fn stale_pty_prompt_is_rejected_by_revision_cas_without_any_side_effect() {
-    if !pty_driver_is_available() {
-        eprintln!("skipping PTY concurrency test because util-linux script is not installed");
-        return;
-    }
-
     let fixture = DraftFixture::new("stale-human-prompt-cas");
     let item_path = fixture
         .project
@@ -812,12 +847,13 @@ fn stale_pty_prompt_is_rejected_by_revision_cas_without_any_side_effect() {
     let state_after_fresh_review = capture_vault_snapshot(&fixture);
 
     // Only now does stale reviewer B make its conflicting choice. The lock is free, so
-    // rejection must come from the expected-revision CAS rather than lock serialization.
+    // rejection must come from the approval-subject/revision CAS rather than lock
+    // serialization.
     send_review_choice(
         &mut stale_reviewer,
         &format!("keep {}", fixture.first_memory_id),
     );
-    let stale_result = wait_for_process(stale_reviewer, Duration::from_secs(15));
+    let stale_result = wait_for_pty_process(stale_reviewer, Duration::from_secs(15));
     assert!(!stale_result.timed_out, "stale PTY reviewer timed out");
     assert!(
         !stale_result.output.status.success(),
@@ -825,11 +861,11 @@ fn stale_pty_prompt_is_rejected_by_revision_cas_without_any_side_effect() {
         recommendation_or_review_error(&stale_result.output)
     );
     let stale_error = recommendation_or_review_error(&stale_result.output);
+    assert!(stale_error.contains(&fixture.conflict_id), "{stale_error}");
     assert!(
-        stale_error.contains("changed concurrently (expected revision 0, current revision 1)"),
+        stale_error.contains("changed before its approval subject was constructed"),
         "{stale_error}"
     );
-    assert!(stale_error.contains("rerun review"), "{stale_error}");
     assert!(
         !stale_error.contains("another rem transaction is active"),
         "the stale reviewer was rejected by the lock instead of CAS: {stale_error}"
@@ -870,11 +906,6 @@ fn stale_pty_prompt_is_rejected_by_revision_cas_without_any_side_effect() {
 
 #[test]
 fn stale_recommend_choice_is_rejected_when_advisory_revision_changes_at_prompt() {
-    if !pty_driver_is_available() {
-        eprintln!("skipping recommendation CAS test because util-linux script is unavailable");
-        return;
-    }
-
     let fixture = DraftFixture::new("stale-recommendation-prompt-cas");
     let recommendation_a = fixture.manifest(
         "recommendation-a.toml",
@@ -961,9 +992,9 @@ fn stale_recommend_choice_is_rejected_when_advisory_revision_changes_at_prompt()
     let state_after_recommendation_b = capture_vault_snapshot(&fixture);
 
     // `recommend` refers to the stale recommendation A object held by the prompt. Even
-    // though the transaction lock is free, recommendation-revision CAS must reject it.
+    // though the transaction lock is free, approval-subject construction must reject it.
     send_review_choice(&mut stale_reviewer, "recommend");
-    let stale_result = wait_for_process(stale_reviewer, Duration::from_secs(15));
+    let stale_result = wait_for_pty_process(stale_reviewer, Duration::from_secs(15));
     assert!(
         !stale_result.timed_out,
         "stale recommendation review timed out"
@@ -974,13 +1005,11 @@ fn stale_recommend_choice_is_rejected_when_advisory_revision_changes_at_prompt()
         recommendation_or_review_error(&stale_result.output)
     );
     let stale_error = recommendation_or_review_error(&stale_result.output);
+    assert!(stale_error.contains(&fixture.conflict_id), "{stale_error}");
     assert!(
-        stale_error.contains("recommendation for conflict")
-            && stale_error
-                .contains("changed concurrently (expected revision 1, current revision 2)"),
+        stale_error.contains("changed before its approval subject was constructed"),
         "{stale_error}"
     );
-    assert!(stale_error.contains("rerun review"), "{stale_error}");
     assert!(!stale_error.contains("another rem transaction is active"));
     let state_after_stale_rejection = capture_vault_snapshot(&fixture);
     state_after_recommendation_b.assert_unchanged(&state_after_stale_rejection);
@@ -1023,11 +1052,6 @@ fn stale_recommend_choice_is_rejected_when_advisory_revision_changes_at_prompt()
 
 #[test]
 fn inflight_applied_retry_is_locked_then_failed_apply_rolls_back_exactly() {
-    if !pty_driver_is_available() {
-        eprintln!("skipping apply concurrency test because util-linux script is not installed");
-        return;
-    }
-
     let fixture = DraftFixture::new("inflight-applied-retry");
     let reviewed = fixture.project.review_ok(
         &fixture.batch_id,
@@ -1056,7 +1080,7 @@ fn inflight_applied_retry_is_locked_then_failed_apply_rolls_back_exactly() {
         fs::read(fixture.project.source_path(&fixture.second_memory_id)).unwrap();
 
     fixture.project.install_blocking_failing_pre_commit_hook();
-    let apply_args = [
+    let apply_args = fixture.project.approval_args(&[
         "conflict",
         "batch",
         "apply",
@@ -1065,12 +1089,12 @@ fn inflight_applied_retry_is_locked_then_failed_apply_rolls_back_exactly() {
         digest.as_str(),
         "--approver",
         "apply-fixture-approver",
-    ];
+    ]);
     let ready = fixture.project.root.join("failed-apply-hook-ready");
     let release = fixture.project.root.join("failed-apply-hook-release");
     let first_apply = fixture
         .project
-        .spawn_blocked_rem(&apply_args, &ready, &release);
+        .spawn_blocked_rem_owned(&apply_args, &ready, &release);
     wait_for_marker(&ready, Duration::from_secs(10));
     assert!(fixture.project.vault.join(".rem/tx/active.lock").is_file());
 
@@ -1106,7 +1130,7 @@ fn inflight_applied_retry_is_locked_then_failed_apply_rolls_back_exactly() {
             .is_file()
     );
     let retry_while_inflight = wait_for_process(
-        fixture.project.spawn_rem(&apply_args),
+        fixture.project.spawn_rem_owned(&apply_args),
         Duration::from_secs(10),
     );
     fs::write(&release, b"release\n").unwrap();
@@ -1157,7 +1181,7 @@ fn inflight_applied_retry_is_locked_then_failed_apply_rolls_back_exactly() {
 
     // Without the hook-control environment, the same hook exits successfully. The
     // recovered ready batch now applies once, and only then is same-digest retry a no-op.
-    let applied = fixture.project.rem_ok(&apply_args);
+    let applied = fixture.project.rem_ok_owned(apply_args.clone());
     assert!(
         applied.contains(&format!("applied {}", fixture.batch_id)),
         "{applied}"
@@ -1205,7 +1229,7 @@ fn inflight_applied_retry_is_locked_then_failed_apply_rolls_back_exactly() {
     let retry_head = fixture.project.head();
     let retry_commit_count = fixture.project.commit_count();
 
-    let true_noop = fixture.project.rem_ok(&apply_args);
+    let true_noop = fixture.project.rem_ok_owned(apply_args.clone());
     assert!(
         true_noop.contains(&format!("no-op {}", fixture.batch_id)),
         "{true_noop}"
@@ -1230,12 +1254,7 @@ fn inflight_applied_retry_is_locked_then_failed_apply_rolls_back_exactly() {
 }
 
 #[test]
-fn staged_tree_injection_from_successful_hook_aborts_apply_and_restores_ready_state() {
-    if !pty_driver_is_available() {
-        eprintln!("skipping staged-tree injection test because util-linux script is unavailable");
-        return;
-    }
-
+fn staged_tree_injection_aborts_apply_but_preserves_external_file_as_recovery_conflict() {
     let fixture = DraftFixture::new("staged-tree-injection");
     let reviewed = fixture.project.review_ok(
         &fixture.batch_id,
@@ -1254,7 +1273,7 @@ fn staged_tree_injection_from_successful_hook_aborts_apply_and_restores_ready_st
     assert!(ready_baseline.transaction_entries.is_empty());
     fixture.project.install_staged_tree_injection_hook();
 
-    let injected_apply = fixture.project.rem(&[
+    let injected_apply = fixture.project.rem_with_approval(&[
         "conflict",
         "batch",
         "apply",
@@ -1270,28 +1289,90 @@ fn staged_tree_injection_from_successful_hook_aborts_apply_and_restores_ready_st
         recommendation_or_review_error(&injected_apply)
     );
     let error = recommendation_or_review_error(&injected_apply);
-    assert!(
-        error.contains("Git hooks changed the commit or commit topology"),
-        "{error}"
-    );
-    assert!(error.contains("transaction will roll back"), "{error}");
+    assert!(error.contains("recovery conflict"), "{error}");
+    assert!(error.contains("hook-injected.md"), "{error}");
     assert_eq!(fixture.project.commit_count(), commits_before);
-    assert!(
-        !fixture.project.vault.join("hook-injected.md").exists(),
-        "rollback retained the hook-injected vault file"
+    assert_eq!(
+        fs::read(fixture.project.vault.join("hook-injected.md")).unwrap(),
+        b"hook-owned staged payload\n",
+        "rollback overwrote the external hook file"
     );
 
     let after_injected_apply = capture_vault_snapshot(&fixture);
-    ready_baseline.assert_unchanged(&after_injected_apply);
-    fixture.project.assert_clean_and_unlocked();
-    let status = fixture
+    assert_eq!(after_injected_apply.head, ready_baseline.head);
+    assert_eq!(after_injected_apply.batch, ready_baseline.batch);
+    assert_eq!(after_injected_apply.item, ready_baseline.item);
+    assert_eq!(
+        after_injected_apply.current_conflict,
+        ready_baseline.current_conflict
+    );
+    assert_eq!(after_injected_apply.history, ready_baseline.history);
+    assert_eq!(after_injected_apply.index, ready_baseline.index);
+    assert_eq!(after_injected_apply.sources, ready_baseline.sources);
+    assert_ne!(
+        after_injected_apply.git_index_tree, ready_baseline.git_index_tree,
+        "external staged bytes were overwritten during rollback"
+    );
+    assert_eq!(
+        fixture.project.git_ok(&["show", ":hook-injected.md"]),
+        "hook-owned staged payload\n",
+        "rollback did not preserve the external staged blob"
+    );
+    assert_eq!(
+        after_injected_apply.git_index_tree.trim(),
+        fs::read_to_string(
+            fixture
+                .project
+                .vault
+                .join(".git/rem-batch-staged-hook-tree")
+        )
+        .unwrap()
+        .trim(),
+        "rollback rewrote the externally diverged raw Git index"
+    );
+    let staged_paths = fixture
         .project
-        .rem_ok(&["conflict", "batch", "status", &fixture.batch_id]);
-    assert!(status.contains("state: draft"), "{status}");
-    assert!(status.contains("ready: true"), "{status}");
+        .git_ok(&["diff", "--cached", "--name-only"])
+        .lines()
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
     assert!(
-        status.contains(&format!("review_digest: {digest}")),
-        "{status}"
+        staged_paths.iter().any(|path| path == "hook-injected.md"),
+        "external staged path disappeared: {staged_paths:?}"
+    );
+    assert!(
+        staged_paths.iter().any(|path| path != "hook-injected.md"),
+        "transaction staging was partially rewritten: {staged_paths:?}"
+    );
+    assert!(
+        after_injected_apply
+            .git_status
+            .contains("A  hook-injected.md"),
+        "external hook file/staging was not preserved: {:?}",
+        after_injected_apply.git_status
+    );
+    assert_eq!(
+        after_injected_apply.transaction_entries.len(),
+        1,
+        "recovery conflict must retain exactly one transaction journal"
+    );
+    let transaction_id = &after_injected_apply.transaction_entries[0];
+    assert!(transaction_id.starts_with("tx-"), "{transaction_id}");
+    assert!(
+        fixture
+            .project
+            .vault
+            .join(".rem/tx")
+            .join(transaction_id)
+            .join("journal.toml")
+            .is_file()
+    );
+    assert!(!fixture.project.vault.join(".rem/tx/active.lock").exists());
+    assert_single_recovery_conflict(
+        &fixture.project,
+        transaction_id,
+        "hook-injected.md",
+        b"hook-owned staged payload\n",
     );
     assert_eq!(
         history_documents(
@@ -1307,7 +1388,6 @@ fn staged_tree_injection_from_successful_hook_aborts_apply_and_restores_ready_st
         "human_revision",
         &[1],
     );
-    fixture.project.assert_healthy(&fixture.conflict_id);
 }
 
 fn capture_vault_snapshot(fixture: &DraftFixture) -> VaultSnapshot {
@@ -1376,6 +1456,32 @@ fn read_optional_file(path: &Path) -> Option<Vec<u8>> {
     }
 }
 
+fn assert_single_recovery_conflict(
+    project: &TempProject,
+    transaction_id: &str,
+    relative: &str,
+    external: &[u8],
+) {
+    let root = project
+        .vault
+        .join(".rem/recovery-conflicts")
+        .join(transaction_id);
+    let mut artifacts = fs::read_dir(&root)
+        .unwrap_or_else(|err| panic!("missing recovery conflict {}: {err}", root.display()))
+        .map(|entry| entry.unwrap().path())
+        .collect::<Vec<_>>();
+    artifacts.sort();
+    assert_eq!(artifacts.len(), 1, "unexpected artifacts: {artifacts:?}");
+    let manifest = fs::read_to_string(artifacts[0].join("manifest.toml")).unwrap();
+    assert!(
+        manifest
+            .lines()
+            .any(|line| line == format!("path = {relative:?}")),
+        "manifest omitted {relative:?}: {manifest}"
+    );
+    assert_eq!(fs::read(artifacts[0].join("external")).unwrap(), external);
+}
+
 fn markdown_body(raw: &[u8]) -> &str {
     let document = std::str::from_utf8(raw).unwrap();
     let remainder = document
@@ -1401,11 +1507,9 @@ fn directory_file_snapshot(directory: &Path) -> Vec<(String, Vec<u8>)> {
     snapshot
 }
 
-fn send_review_choice(child: &mut Child, choice: &str) {
-    use std::io::Write;
-
-    writeln!(child.stdin.as_mut().unwrap(), "{choice}").unwrap();
-    drop(child.stdin.take());
+fn send_review_choice(child: &mut PtyProcess, choice: &str) {
+    child.write_line(choice);
+    child.close_input();
 }
 
 fn recommendation_or_review_error(output: &Output) -> String {
@@ -1459,6 +1563,10 @@ fn wait_for_process(mut child: Child, timeout: Duration) -> WaitedOutput {
     }
 }
 
+fn wait_for_pty_process(child: PtyProcess, timeout: Duration) -> PtyWaitedOutput {
+    child.wait(timeout)
+}
+
 fn wait_for_marker(path: &Path, timeout: Duration) {
     let started = Instant::now();
     while !path.is_file() {
@@ -1471,28 +1579,8 @@ fn wait_for_marker(path: &Path, timeout: Duration) {
     }
 }
 
-fn wait_for_transcript(child: &mut Child, path: &Path, needle: &str, timeout: Duration) {
-    let started = Instant::now();
-    loop {
-        let transcript = fs::read_to_string(path).unwrap_or_default();
-        if transcript.contains(needle) {
-            return;
-        }
-        if let Some(status) = child.try_wait().unwrap() {
-            panic!(
-                "PTY reviewer exited with {status} before prompt appeared; transcript:\n{transcript}"
-            );
-        }
-        if started.elapsed() >= timeout {
-            child.kill().unwrap();
-            let _ = child.wait();
-            panic!(
-                "timed out waiting for prompt {needle:?} in transcript {}:\n{transcript}",
-                path.display()
-            );
-        }
-        thread::sleep(Duration::from_millis(10));
-    }
+fn wait_for_transcript(child: &mut PtyProcess, _path: &Path, needle: &str, timeout: Duration) {
+    child.wait_for_transcript(needle, timeout);
 }
 
 fn history_documents(directory: &Path, event: &str) -> Vec<String> {
@@ -1519,15 +1607,6 @@ fn assert_revision_sequence(directory: &Path, event: &str, key: &str, expected: 
     assert_eq!(revisions, expected, "history: {documents:#?}");
     let unique = revisions.iter().copied().collect::<BTreeSet<_>>();
     assert_eq!(unique.len(), revisions.len(), "duplicate revisions found");
-}
-
-fn pty_driver_is_available() -> bool {
-    Command::new("script")
-        .arg("--version")
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|status| status.success())
 }
 
 fn added_id(output: &str) -> String {

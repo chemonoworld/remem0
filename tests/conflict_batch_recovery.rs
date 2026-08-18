@@ -1,13 +1,24 @@
 #![cfg(unix)]
 
+mod support;
+
 use std::{
     collections::BTreeMap,
     fs,
-    io::Write,
     path::{Path, PathBuf},
-    process::{Command, Output, Stdio},
-    time::{SystemTime, UNIX_EPOCH},
+    process::{Command, Output},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
+
+use support::{
+    approval::{TestApprovalSigner, run_signer_process_if_requested},
+    pty::{PtyCommand, run_lines},
+};
+
+#[test]
+fn approval_signer_process() {
+    run_signer_process_if_requested();
+}
 
 const FAILPOINT_ENV: &str = "REM_TEST_TRANSACTION_FAILPOINT";
 
@@ -39,6 +50,15 @@ impl ApplyFailpoint {
 
     fn wrote_final_ledger(self) -> bool {
         matches!(self, Self::AfterLedgerWrite)
+    }
+
+    fn expected_journal_phase(self) -> &'static str {
+        match self {
+            Self::BeforeConflictArchive => "prepared",
+            Self::AfterConflictArchive | Self::BeforeLedgerWrite | Self::AfterLedgerWrite => {
+                "mutated"
+            }
+        }
     }
 }
 
@@ -84,6 +104,7 @@ impl TempProject {
             "--storage",
             "local",
         ]);
+        self.rem_ok_owned(TestApprovalSigner::ensure_in(&self.root).enroll_args());
         self.assert_git_clean();
         self.assert_no_transaction_residue();
     }
@@ -110,6 +131,11 @@ impl TempProject {
             .unwrap()
     }
 
+    fn rem_at_failpoint_owned(&self, failpoint: ApplyFailpoint, args: &[String]) -> Output {
+        let borrowed = args.iter().map(String::as_str).collect::<Vec<_>>();
+        self.rem_at_failpoint(failpoint, &borrowed)
+    }
+
     fn rem_ok(&self, args: &[&str]) -> String {
         let output = self.rem(args);
         if !output.status.success() {
@@ -122,34 +148,42 @@ impl TempProject {
         String::from_utf8(output.stdout).unwrap()
     }
 
+    fn approval_args(&self, args: &[&str]) -> Vec<String> {
+        let mut owned = args
+            .iter()
+            .map(|arg| (*arg).to_string())
+            .collect::<Vec<_>>();
+        owned.extend(TestApprovalSigner::ensure_in(&self.root).signing_args());
+        owned
+    }
+
+    fn rem_ok_owned(&self, args: Vec<String>) -> String {
+        let borrowed = args.iter().map(String::as_str).collect::<Vec<_>>();
+        self.rem_ok(&borrowed)
+    }
+
     fn review_in_pty(&self, batch_id: &str, choice: &str) -> Output {
-        let mut child = Command::new("script")
+        let mut command = PtyCommand::new(env!("CARGO_BIN_EXE_rem"));
+        command
             .args([
-                "--quiet",
-                "--return",
-                "--echo",
+                "--color",
                 "never",
-                "--command",
-                "exec \"$REM_BATCH_RECOVERY_BIN\" --color never conflict batch review \"$BATCH_ID\" --reviewer recovery-fixture-human",
-                "/dev/null",
+                "conflict",
+                "batch",
+                "review",
+                batch_id,
+                "--reviewer",
+                "recovery-fixture-human",
             ])
             .env("REM_HOME", &self.rem_home)
-            .env("REM_BATCH_RECOVERY_BIN", env!("CARGO_BIN_EXE_rem"))
-            .env("BATCH_ID", batch_id)
             .env_remove(FAILPOINT_ENV)
             .env_remove("NO_COLOR")
             .env_remove("CLICOLOR")
             .env_remove("CLICOLOR_FORCE")
             .env_remove("FORCE_COLOR")
-            .current_dir(&self.root)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        writeln!(child.stdin.as_mut().unwrap(), "{choice}").unwrap();
-        drop(child.stdin.take());
-        child.wait_with_output().unwrap()
+            .current_dir(&self.root);
+        command.args(TestApprovalSigner::ensure_in(&self.root).signing_args());
+        run_lines(command, [choice], Duration::from_secs(30))
     }
 
     fn git_ok(&self, args: &[&str]) -> String {
@@ -358,19 +392,17 @@ impl ReadyFixture {
     }
 
     fn crash_apply(&self, failpoint: ApplyFailpoint) -> Output {
-        self.project.rem_at_failpoint(
-            failpoint,
-            &[
-                "conflict",
-                "batch",
-                "apply",
-                &self.batch_id,
-                "--approve",
-                &self.digest,
-                "--approver",
-                "recovery-fixture-approver",
-            ],
-        )
+        let args = self.project.approval_args(&[
+            "conflict",
+            "batch",
+            "apply",
+            &self.batch_id,
+            "--approve",
+            &self.digest,
+            "--approver",
+            "recovery-fixture-approver",
+        ]);
+        self.project.rem_at_failpoint_owned(failpoint, &args)
     }
 
     fn assert_crash_shape(&self, failpoint: ApplyFailpoint) {
@@ -458,7 +490,11 @@ impl ReadyFixture {
         let journals = self.project.journal_directories();
         assert_eq!(journals.len(), 1, "expected one journal at {failpoint:?}");
         let journal = fs::read_to_string(journals[0].join("journal.toml")).unwrap();
-        assert_eq!(journal_field(&journal, "phase"), Some("prepared"));
+        assert_eq!(
+            journal_field(&journal, "phase"),
+            Some(failpoint.expected_journal_phase()),
+            "durable journal phase at {failpoint:?}"
+        );
         assert!(
             self.project
                 .transaction_root()
@@ -519,7 +555,7 @@ impl ReadyFixture {
     fn assert_same_digest_reapplies(&self) {
         let head_before = self.project.head();
         let commits_before = self.project.commit_count();
-        let applied = self.project.rem_ok(&[
+        let applied = self.project.rem_ok_owned(self.project.approval_args(&[
             "conflict",
             "batch",
             "apply",
@@ -528,7 +564,7 @@ impl ReadyFixture {
             &self.digest,
             "--approver",
             "recovery-fixture-approver",
-        ]);
+        ]));
         assert!(
             applied.contains(&format!("applied {}", self.batch_id)),
             "{applied}"
@@ -602,13 +638,6 @@ fn recover_after_ledger_write_restores_ready_batch_and_reapplies() {
 }
 
 fn assert_apply_crash_rolls_back(failpoint: ApplyFailpoint) {
-    if !pty_driver_is_available() {
-        eprintln!(
-            "skipping conflict batch recovery PTY test because util-linux script is unavailable"
-        );
-        return;
-    }
-
     let fixture = ReadyFixture::new(failpoint.label());
     let crashed = fixture.crash_apply(failpoint);
     assert_eq!(
@@ -624,13 +653,6 @@ fn assert_apply_crash_rolls_back(failpoint: ApplyFailpoint) {
     assert!(recovered.contains("rolled-back"), "{recovered}");
     fixture.assert_exactly_restored();
     fixture.assert_same_digest_reapplies();
-}
-
-fn pty_driver_is_available() -> bool {
-    Command::new("script")
-        .arg("--version")
-        .output()
-        .is_ok_and(|output| output.status.success())
 }
 
 fn added_id(output: &str) -> String {

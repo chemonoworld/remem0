@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     frontmatter::{self, FieldValue},
-    output,
+    output, transaction,
     workspace::Workspace,
 };
 
@@ -285,17 +285,33 @@ pub fn write_memory(workspace: &Workspace, memory: &Memory) -> Result<Memory> {
             MemoryType::Long => workspace.long_dir(),
         },
     };
-    fs::create_dir_all(&dir).wrap_err_with(|| format!("failed to create {}", dir.display()))?;
     let path = dir.join(format!("{}.md", memory.metadata.id));
-    match fs::symlink_metadata(&path) {
-        Ok(_) => ensure_mutable_memory_path(&path)?,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-        Err(err) => {
-            return Err(err)
-                .wrap_err_with(|| format!("failed to inspect memory {}", path.display()));
+    match transaction::transaction_path_entry(&path)? {
+        transaction::TransactionPathEntry::Live => match fs::symlink_metadata(&path) {
+            Ok(_) => ensure_mutable_memory_path(&path)?,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                return Err(err)
+                    .wrap_err_with(|| format!("failed to inspect memory {}", path.display()));
+            }
+        },
+        transaction::TransactionPathEntry::Absent => {}
+        transaction::TransactionPathEntry::Regular { .. } => {}
+        transaction::TransactionPathEntry::Symlink { .. } => {
+            return Err(eyre!(
+                "refusing to mutate symlinked memory {}; replace it with a regular vault file first",
+                path.display()
+            ));
+        }
+        transaction::TransactionPathEntry::Directory => {
+            return Err(eyre!(
+                "memory path {} must be a regular file",
+                path.display()
+            ));
         }
     }
-    fs::write(&path, memory.to_markdown())
+    let raw = memory.to_markdown();
+    transaction::write_owned_regular(&path, raw.as_bytes())
         .wrap_err_with(|| format!("failed to write {}", path.display()))?;
 
     let mut written = memory.clone();
@@ -304,9 +320,29 @@ pub fn write_memory(workspace: &Workspace, memory: &Memory) -> Result<Memory> {
 }
 
 pub fn read_memory(path: &Path) -> Result<Memory> {
-    let raw = fs::read_to_string(path)
-        .wrap_err_with(|| format!("failed to read memory {}", path.display()))?;
-    let (frontmatter, body) = frontmatter::split_document(&raw)
+    let raw = match transaction::transaction_path_entry(path)? {
+        transaction::TransactionPathEntry::Live => fs::read_to_string(path)
+            .wrap_err_with(|| format!("failed to read memory {}", path.display()))?,
+        transaction::TransactionPathEntry::Regular { bytes, .. } => String::from_utf8(bytes)
+            .wrap_err_with(|| format!("memory {} is not valid UTF-8", path.display()))?,
+        transaction::TransactionPathEntry::Absent => {
+            return Err(eyre!("memory {} is absent", path.display()));
+        }
+        transaction::TransactionPathEntry::Symlink { .. } => {
+            return Err(eyre!(
+                "memory {} must be a regular vault file, not a symlink",
+                path.display()
+            ));
+        }
+        transaction::TransactionPathEntry::Directory => {
+            return Err(eyre!("memory {} must be a regular file", path.display()));
+        }
+    };
+    parse_memory_document(path, &raw)
+}
+
+fn parse_memory_document(path: &Path, raw: &str) -> Result<Memory> {
+    let (frontmatter, body) = frontmatter::split_document(raw)
         .wrap_err_with(|| format!("failed to parse memory {}", path.display()))?;
 
     let memory_type = required_scalar(&frontmatter, "type")?.parse()?;
@@ -340,6 +376,85 @@ pub fn read_memory(path: &Path) -> Result<Memory> {
     Ok(memory)
 }
 
+fn prepared_memories(workspace: &Workspace, include_archived: bool) -> Result<Vec<Memory>> {
+    let short = workspace.short_dir();
+    let long = workspace.long_dir();
+    let archive = workspace.archive_dir();
+    let mut memories = Vec::new();
+    for (path, raw) in transaction::prepared_baseline_regular_entries()? {
+        let in_memory_directory = path
+            .parent()
+            .is_some_and(|parent| parent == short || parent == long)
+            || (include_archived && path.parent().is_some_and(|parent| parent == archive));
+        if !in_memory_directory || path.extension().is_none_or(|extension| extension != "md") {
+            continue;
+        }
+        let raw = match std::str::from_utf8(&raw) {
+            Ok(raw) => raw,
+            Err(_) => {
+                output::warning(format!(
+                    "{}: Prepared memory is not valid UTF-8",
+                    path.display()
+                ));
+                continue;
+            }
+        };
+        match parse_memory_document(&path, raw) {
+            Ok(memory) => memories.push(memory),
+            Err(err) => output::warning(format!("{}: {err}", path.display())),
+        }
+    }
+    Ok(memories)
+}
+
+pub fn find_prepared_memory(
+    workspace: &Workspace,
+    id_or_prefix: &str,
+    include_archived: bool,
+) -> Result<Memory> {
+    let mut exact_matches = Vec::new();
+    let mut prefix_matches = Vec::new();
+    for memory in prepared_memories(workspace, include_archived)? {
+        if memory.metadata.id == id_or_prefix {
+            exact_matches.push(memory);
+        } else if memory.metadata.id.starts_with(id_or_prefix) {
+            prefix_matches.push(memory);
+        }
+    }
+    if !exact_matches.is_empty() {
+        return select_exact_match(id_or_prefix, exact_matches);
+    }
+    match prefix_matches.len() {
+        0 => Err(eyre!(
+            "no memory found for {id_or_prefix:?} in the resolved Prepared baseline"
+        )),
+        1 => Ok(prefix_matches.remove(0)),
+        _ => Err(eyre!(
+            "memory prefix {id_or_prefix:?} is ambiguous in the resolved Prepared baseline"
+        )),
+    }
+}
+
+pub fn find_prepared_memories_by_source_identity(
+    workspace: &Workspace,
+    source: &str,
+    source_id: &str,
+) -> Result<Vec<Memory>> {
+    if source.trim().is_empty() {
+        return Err(eyre!("memory source cannot be empty"));
+    }
+    if source_id.trim().is_empty() {
+        return Err(eyre!("source_id cannot be empty"));
+    }
+    Ok(prepared_memories(workspace, true)?
+        .into_iter()
+        .filter(|memory| {
+            memory.metadata.source.as_deref() == Some(source)
+                && memory.metadata.source_id.as_deref() == Some(source_id)
+        })
+        .collect())
+}
+
 pub fn list_memories(workspace: &Workspace, filter: &MemoryFilter) -> Result<Vec<Memory>> {
     let mut memories = Vec::new();
     for path in memory_paths(workspace, filter.include_archived)? {
@@ -355,33 +470,6 @@ pub fn list_memories(workspace: &Workspace, filter: &MemoryFilter) -> Result<Vec
     Ok(memories)
 }
 
-pub fn find_memories_by_source_identity(
-    workspace: &Workspace,
-    source: &str,
-    source_id: &str,
-) -> Result<Vec<Memory>> {
-    if source.trim().is_empty() {
-        return Err(eyre!("memory source cannot be empty"));
-    }
-    if source_id.trim().is_empty() {
-        return Err(eyre!("source_id cannot be empty"));
-    }
-
-    Ok(list_memories(
-        workspace,
-        &MemoryFilter {
-            include_archived: true,
-            ..MemoryFilter::default()
-        },
-    )?
-    .into_iter()
-    .filter(|memory| {
-        memory.metadata.source.as_deref() == Some(source)
-            && memory.metadata.source_id.as_deref() == Some(source_id)
-    })
-    .collect())
-}
-
 pub fn bodies_match(left: &str, right: &str) -> bool {
     canonical_body(left) == canonical_body(right)
 }
@@ -394,6 +482,11 @@ pub fn memory_paths(workspace: &Workspace, include_archived: bool) -> Result<Vec
 
     let mut paths = Vec::new();
     for dir in dirs {
+        if let Some(mut logical) = transaction::transaction_paths_under(&dir, false)? {
+            logical.retain(|path| path.extension().is_some_and(|extension| extension == "md"));
+            paths.extend(logical);
+            continue;
+        }
         if !dir.exists() {
             continue;
         }
@@ -455,10 +548,19 @@ pub fn update_memory(
     body: String,
     append: bool,
 ) -> Result<Memory> {
+    let memory = find_memory(workspace, id, false)?;
+    update_prepared_memory(workspace, memory, body, append)
+}
+
+pub fn update_prepared_memory(
+    workspace: &Workspace,
+    mut memory: Memory,
+    body: String,
+    append: bool,
+) -> Result<Memory> {
     if body.trim().is_empty() {
         return Err(eyre!("updated body cannot be empty"));
     }
-    let mut memory = find_memory(workspace, id, false)?;
     ensure_active_memory(&memory, "updated")?;
     let original_path = memory.path.clone();
     memory.body = if append {
@@ -470,21 +572,19 @@ pub fn update_memory(
     let written = write_memory(workspace, &memory)?;
     if original_path.as_ref() != written.path.as_ref()
         && let Some(path) = original_path
-        && path.exists()
     {
-        fs::remove_file(path)?;
+        transaction::remove_owned_file(&path)?;
     }
     Ok(written)
 }
 
-pub fn supersede_memory(
+pub fn supersede_prepared_memory(
     workspace: &Workspace,
-    id: &str,
+    mut superseded: Memory,
     input: CreateMemoryInput,
 ) -> Result<(Memory, Memory)> {
     validate_create_input(&input)?;
 
-    let mut superseded = find_memory(workspace, id, true)?;
     if superseded.metadata.status != MemoryStatus::Active {
         return Err(eyre!(
             "only active memories can be superseded; {} is {}",
@@ -493,7 +593,7 @@ pub fn supersede_memory(
         ));
     }
     if let (Some(source), Some(source_id)) = (input.source.as_deref(), input.source_id.as_deref()) {
-        let matches = find_memories_by_source_identity(workspace, source, source_id)?;
+        let matches = find_prepared_memories_by_source_identity(workspace, source, source_id)?;
         if let Some(existing) = matches.first() {
             let action = if existing.metadata.id == superseded.metadata.id {
                 "use update for the same source event"
@@ -542,7 +642,15 @@ pub fn supersede_memory(
 }
 
 pub fn delete_memory(workspace: &Workspace, id: &str, hard: bool) -> Result<Memory> {
-    let mut memory = find_memory(workspace, id, true)?;
+    let memory = find_memory(workspace, id, true)?;
+    delete_prepared_memory(workspace, memory, hard)
+}
+
+pub fn delete_prepared_memory(
+    workspace: &Workspace,
+    mut memory: Memory,
+    hard: bool,
+) -> Result<Memory> {
     if memory.metadata.status == MemoryStatus::Superseded {
         return Err(eyre!(
             "superseded memory {} is immutable; keep it to preserve provenance",
@@ -555,7 +663,7 @@ pub fn delete_memory(workspace: &Workspace, id: &str, hard: bool) -> Result<Memo
     }
     if hard {
         if let Some(path) = &memory.path {
-            fs::remove_file(path)?;
+            transaction::remove_owned_file(path)?;
         }
         return Ok(memory);
     }
@@ -565,14 +673,32 @@ pub fn delete_memory(workspace: &Workspace, id: &str, hard: bool) -> Result<Memo
     let written = write_memory(workspace, &memory)?;
     if original_path.as_ref() != written.path.as_ref()
         && let Some(path) = original_path
-        && path.exists()
     {
-        fs::remove_file(path)?;
+        transaction::remove_owned_file(&path)?;
     }
     Ok(written)
 }
 
 pub fn ensure_mutable_memory_path(path: &Path) -> Result<()> {
+    match transaction::transaction_path_entry(path)? {
+        transaction::TransactionPathEntry::Live => {}
+        transaction::TransactionPathEntry::Regular { .. } => return Ok(()),
+        transaction::TransactionPathEntry::Symlink { .. } => {
+            return Err(eyre!(
+                "refusing to mutate symlinked memory {}; replace it with a regular vault file first",
+                path.display()
+            ));
+        }
+        transaction::TransactionPathEntry::Absent => {
+            return Err(eyre!("memory {} is absent", path.display()));
+        }
+        transaction::TransactionPathEntry::Directory => {
+            return Err(eyre!(
+                "memory path {} must be a regular file",
+                path.display()
+            ));
+        }
+    }
     let metadata = fs::symlink_metadata(path)
         .wrap_err_with(|| format!("failed to inspect memory {}", path.display()))?;
     if metadata.file_type().is_symlink() {
@@ -595,12 +721,11 @@ pub fn ensure_active_memory(memory: &Memory, action: &str) -> Result<()> {
     Ok(())
 }
 
-pub fn promote_memory(
+pub fn promote_prepared_memory(
     workspace: &Workspace,
-    id: &str,
+    source: Memory,
     body_override: Option<String>,
 ) -> Result<Memory> {
-    let source = find_memory(workspace, id, false)?;
     ensure_active_memory(&source, "promoted")?;
     if source.metadata.memory_type != MemoryType::Short {
         return Err(eyre!("only short-term memories can be promoted"));

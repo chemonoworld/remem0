@@ -7,17 +7,21 @@ use std::{
 
 use color_eyre::eyre::{Result, WrapErr, eyre};
 use serde::Deserialize;
+use sha2::{Digest as _, Sha256};
 
 use crate::{
+    approval::{LedgerProofLink, ProofKind},
     conflict::{Conflict, ConflictKind, ConflictStatus, DecisionDiagnostic},
     frontmatter::{self, FieldValue},
     git_command,
     memory::{self, Memory},
     semantic::{self, SemanticExtraction, SemanticFact},
+    transaction,
     workspace::{self, Workspace},
 };
 
-const LEDGER_VERSION: &str = "2";
+pub const LEGACY_LEDGER_VERSION: u32 = 2;
+pub const CURRENT_LEDGER_VERSION: u32 = 3;
 const MAX_RECOMMENDATION_BYTES: u64 = 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -126,17 +130,33 @@ impl FromStr for BatchState {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ConflictBatch {
+    pub ledger_version: u32,
     pub id: String,
     pub state: BatchState,
     pub created_at: String,
     pub conflict_ids: Vec<String>,
     pub approved_digest: Option<String>,
     pub final_approved_by: Option<String>,
+    pub final_approval_id: Option<String>,
+    pub final_approval_subject_digest: Option<String>,
     pub applied_at: Option<String>,
+}
+
+impl ConflictBatch {
+    pub fn approval_status(&self) -> ApprovalAnchorStatus {
+        if self.ledger_version == LEGACY_LEDGER_VERSION {
+            ApprovalAnchorStatus::LegacyUnanchored
+        } else if self.final_approval_id.is_some() {
+            ApprovalAnchorStatus::Anchored
+        } else {
+            ApprovalAnchorStatus::Unanchored
+        }
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ConflictBatchItem {
+    pub ledger_version: u32,
     pub batch_id: String,
     pub conflict_id: String,
     pub evidence_hash: String,
@@ -160,6 +180,9 @@ pub struct ConflictBatchItem {
     pub effective_at: Option<String>,
     pub human_reason: Option<String>,
     pub human_decided_by: Option<String>,
+    pub human_approval_id: Option<String>,
+    pub human_approval_action: Option<String>,
+    pub human_approval_subject_digest: Option<String>,
     pub human_decided_at: Option<String>,
     pub human_revision: u64,
 }
@@ -170,6 +193,16 @@ impl ConflictBatchItem {
             (Risk::Critical, _) | (_, Some(Risk::Critical)) => Risk::Critical,
             (Risk::Uncertain, _) | (_, Some(Risk::Uncertain)) => Risk::Uncertain,
             _ => Risk::Normal,
+        }
+    }
+
+    pub fn approval_status(&self) -> ApprovalAnchorStatus {
+        if self.ledger_version == LEGACY_LEDGER_VERSION {
+            ApprovalAnchorStatus::LegacyUnanchored
+        } else if self.human_approval_id.is_some() {
+            ApprovalAnchorStatus::Anchored
+        } else {
+            ApprovalAnchorStatus::Unanchored
         }
     }
 }
@@ -195,6 +228,23 @@ pub enum ItemState {
     Applied,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ApprovalAnchorStatus {
+    Anchored,
+    Unanchored,
+    LegacyUnanchored,
+}
+
+impl ApprovalAnchorStatus {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Anchored => "anchored",
+            Self::Unanchored => "unanchored",
+            Self::LegacyUnanchored => "legacy-unanchored",
+        }
+    }
+}
+
 impl ItemState {
     pub fn label(self) -> &'static str {
         match self {
@@ -213,6 +263,10 @@ pub struct BatchItemStatus {
     pub state: ItemState,
     pub decision: Option<ConflictDecision>,
     pub risk: Risk,
+    pub approval_status: ApprovalAnchorStatus,
+    pub approval_id: Option<String>,
+    pub approval_action: Option<String>,
+    pub approval_subject_digest: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -221,6 +275,10 @@ pub struct BatchStatus {
     pub items: Vec<BatchItemStatus>,
     pub ready: bool,
     pub digest: Option<String>,
+    pub approval_status: ApprovalAnchorStatus,
+    pub approval_id: Option<String>,
+    pub approval_action: Option<String>,
+    pub approval_subject_digest: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -249,6 +307,27 @@ pub struct HistorySummary {
     pub occurred_at: Option<String>,
     pub recommendation_revision: Option<u64>,
     pub human_revision: Option<u64>,
+    pub ledger_version: Option<u32>,
+    pub approval_status: ApprovalAnchorStatus,
+    pub approval_id: Option<String>,
+    pub approval_action: Option<String>,
+    pub approval_subject_digest: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub enum LedgerApprovalPurpose {
+    HumanDecision,
+    BatchApply,
+}
+
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub struct LedgerApprovalReference {
+    pub approval_id: String,
+    pub purpose: LedgerApprovalPurpose,
+    pub batch_id: String,
+    pub approval_action: String,
+    pub approval_subject_digest: [u8; 32],
+    pub issued_at: i64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -274,6 +353,7 @@ struct RecommendationInput {
 
 #[derive(Clone, Debug)]
 struct HistoryEvent {
+    ledger_version: u32,
     event: String,
     batch_id: String,
     conflict_id: String,
@@ -288,6 +368,9 @@ struct HistoryEvent {
     keep: Option<String>,
     effective_at: Option<String>,
     actor: Option<String>,
+    approval_id: Option<String>,
+    approval_action: Option<String>,
+    approval_subject_digest: Option<String>,
     reason: Option<String>,
     occurred_at: String,
     review_digest: Option<String>,
@@ -303,10 +386,13 @@ struct ReferenceExpectations {
     fact_hashes: BTreeMap<String, String>,
     applied_batch_ids: Vec<String>,
     unbound_legacy_records: usize,
+    approval_references: Vec<LedgerApprovalReference>,
+    applied_v2_batch_ids: Vec<String>,
 }
 
 #[derive(Clone, Debug)]
 struct StructuredHistory {
+    ledger_version: u32,
     event: String,
     batch_id: String,
     conflict_id: String,
@@ -321,6 +407,9 @@ struct StructuredHistory {
     keep: Option<String>,
     effective_at: Option<String>,
     actor: Option<String>,
+    approval_id: Option<String>,
+    approval_action: Option<String>,
+    approval_subject_digest: Option<String>,
     reason: Option<String>,
     occurred_at: String,
     review_digest: Option<String>,
@@ -332,17 +421,42 @@ pub fn create_batch(
     workspace: &Workspace,
     conflicts: &[Conflict],
 ) -> Result<(ConflictBatch, bool)> {
+    create_batch_from(workspace, workspace, conflicts)
+}
+
+pub fn preview_v3_batch_id(conflicts: &[Conflict]) -> Result<String> {
     if conflicts.is_empty() {
         return Err(eyre!("no open semantic conflicts to put in a batch"));
     }
-    let mut conflicts = conflicts.to_vec();
+    let mut conflicts = conflicts.iter().collect::<Vec<_>>();
     conflicts.sort_by(|left, right| left.id.cmp(&right.id));
+    let mut seen = BTreeSet::new();
+    for conflict in &conflicts {
+        validate_id(&conflict.id, "conflict")?;
+        validate_id(&conflict.evidence_hash, "evidence")?;
+        if !seen.insert(conflict.id.as_str()) {
+            return Err(eyre!(
+                "conflict {} occurs more than once in the proposed batch",
+                conflict.id
+            ));
+        }
+    }
     let canonical = conflicts
         .iter()
         .map(|conflict| format!("{}:{}", conflict.id, conflict.evidence_hash))
         .collect::<Vec<_>>()
         .join("\n");
-    let id = semantic::strong_id("batch", &canonical);
+    Ok(semantic::strong_id(
+        "batch",
+        &format!("version:{CURRENT_LEDGER_VERSION}\n{canonical}"),
+    ))
+}
+
+pub fn preview_batch(
+    workspace: &Workspace,
+    conflicts: &[Conflict],
+) -> Result<(ConflictBatch, Vec<ConflictBatchItem>)> {
+    let id = preview_v3_batch_id(conflicts)?;
     let mut items = conflicts
         .iter()
         .map(|conflict| capture_item(workspace, &id, conflict))
@@ -355,21 +469,117 @@ pub fn create_batch(
             .then_with(|| left.conflict_id.cmp(&right.conflict_id))
     });
     let batch = ConflictBatch {
+        ledger_version: CURRENT_LEDGER_VERSION,
+        id,
+        state: BatchState::Draft,
+        created_at: semantic::now_unix_seconds().to_string(),
+        conflict_ids: items.iter().map(|item| item.conflict_id.clone()).collect(),
+        approved_digest: None,
+        final_approved_by: None,
+        final_approval_id: None,
+        final_approval_subject_digest: None,
+        applied_at: None,
+    };
+    Ok((batch, items))
+}
+
+pub fn load_existing_batch_for_conflicts(
+    workspace: &Workspace,
+    conflicts: &[Conflict],
+) -> Result<Option<(ConflictBatch, Vec<ConflictBatchItem>)>> {
+    let id = preview_v3_batch_id(conflicts)?;
+    let path = batch_manifest_path(workspace, &id)?;
+    let exists = match transaction::transaction_path_entry(&path)? {
+        transaction::TransactionPathEntry::Live => path.exists(),
+        transaction::TransactionPathEntry::Regular { .. } => true,
+        transaction::TransactionPathEntry::Absent => false,
+        transaction::TransactionPathEntry::Symlink { .. }
+        | transaction::TransactionPathEntry::Directory => {
+            return Err(eyre!(
+                "conflict batch path {} must be a regular file",
+                path.display()
+            ));
+        }
+    };
+    if !exists {
+        return Ok(None);
+    }
+    let batch = load_batch(workspace, &id)?;
+    let items = load_batch_items(workspace, &batch)?;
+    let expected = conflicts
+        .iter()
+        .map(|conflict| (conflict.id.as_str(), conflict.evidence_hash.as_str()))
+        .collect::<BTreeMap<_, _>>();
+    let actual = items
+        .iter()
+        .map(|item| (item.conflict_id.as_str(), item.evidence_hash.as_str()))
+        .collect::<BTreeMap<_, _>>();
+    if actual != expected {
+        return Err(eyre!(
+            "conflict batch {} has an inconsistent stored evidence snapshot",
+            id
+        ));
+    }
+    Ok(Some((batch, items)))
+}
+
+pub fn create_batch_from(
+    read_workspace: &Workspace,
+    write_workspace: &Workspace,
+    conflicts: &[Conflict],
+) -> Result<(ConflictBatch, bool)> {
+    if conflicts.is_empty() {
+        return Err(eyre!("no open semantic conflicts to put in a batch"));
+    }
+    let mut conflicts = conflicts.to_vec();
+    conflicts.sort_by(|left, right| left.id.cmp(&right.id));
+    let canonical = conflicts
+        .iter()
+        .map(|conflict| format!("{}:{}", conflict.id, conflict.evidence_hash))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let id = preview_v3_batch_id(&conflicts)?;
+    let mut items = conflicts
+        .iter()
+        .map(|conflict| capture_item(read_workspace, &id, conflict))
+        .collect::<Result<Vec<_>>>()?;
+    validate_no_overlapping_items(&items)?;
+    items.sort_by(|left, right| {
+        left.review_risk()
+            .priority()
+            .cmp(&right.review_risk().priority())
+            .then_with(|| left.conflict_id.cmp(&right.conflict_id))
+    });
+    let batch = ConflictBatch {
+        ledger_version: CURRENT_LEDGER_VERSION,
         id: id.clone(),
         state: BatchState::Draft,
         created_at: semantic::now_unix_seconds().to_string(),
         conflict_ids: items.iter().map(|item| item.conflict_id.clone()).collect(),
         approved_digest: None,
         final_approved_by: None,
+        final_approval_id: None,
+        final_approval_subject_digest: None,
         applied_at: None,
     };
 
-    ensure_batch_layout(workspace, &id)?;
-    let manifest_path = batch_manifest_path(workspace, &id)?;
-    if manifest_path.exists() {
-        let existing = load_batch(workspace, &id)?;
+    let read_manifest_path = batch_manifest_path(read_workspace, &id)?;
+    let manifest_exists = match transaction::transaction_path_entry(&read_manifest_path)? {
+        transaction::TransactionPathEntry::Live => read_manifest_path.exists(),
+        transaction::TransactionPathEntry::Regular { .. } => true,
+        transaction::TransactionPathEntry::Absent => false,
+        transaction::TransactionPathEntry::Symlink { .. }
+        | transaction::TransactionPathEntry::Directory => {
+            return Err(eyre!(
+                "conflict batch path {} must be a regular file",
+                read_manifest_path.display()
+            ));
+        }
+    };
+    if manifest_exists {
+        let existing = load_batch(read_workspace, &id)?;
         if existing.conflict_ids == batch.conflict_ids {
-            let items = load_batch_items(workspace, &existing)?;
+            let items = load_batch_items(read_workspace, &existing)?;
             let mut evidence = items
                 .iter()
                 .map(|item| format!("{}:{}", item.conflict_id, item.evidence_hash))
@@ -390,13 +600,15 @@ pub fn create_batch(
         ));
     }
 
+    ensure_batch_layout(write_workspace, &id)?;
+    let manifest_path = batch_manifest_path(write_workspace, &id)?;
     write_new_regular(&manifest_path, &render_batch(&batch), "conflict batch")?;
     for item in &items {
-        let path = batch_item_path(workspace, &id, &item.conflict_id)?;
+        let path = batch_item_path(write_workspace, &id, &item.conflict_id)?;
         write_new_regular(&path, &render_item(item), "conflict batch item")?;
         let mut event = HistoryEvent::from_item("created", item, Some("rem"), None);
         event.occurred_at = batch.created_at.clone();
-        write_history_event(workspace, &event)?;
+        write_history_event(write_workspace, &event)?;
     }
     Ok((batch, true))
 }
@@ -549,6 +761,9 @@ pub fn import_recommendations(
             item.recommended_by.as_deref(),
             item.recommendation_reason.as_deref(),
         );
+        // Existing v2 records remain byte-for-byte immutable, but every history
+        // record created by this implementation uses the current schema.
+        event.ledger_version = CURRENT_LEDGER_VERSION;
         event.occurred_at = item
             .recommendation_at
             .clone()
@@ -558,16 +773,35 @@ pub fn import_recommendations(
     Ok(changed.len())
 }
 
-pub fn save_human_decisions(
+#[allow(clippy::too_many_arguments)]
+pub fn save_human_decisions_anchored(
     workspace: &Workspace,
     batch_id: &str,
     reviewer: &str,
     decisions: &[HumanDecisionInput],
+    approval_id: &str,
+    approval_action: &str,
+    approval_subject_digest: [u8; 32],
+    decided_at: i64,
 ) -> Result<usize> {
     validate_actor(reviewer, "reviewer")?;
-    let batch = load_batch(workspace, batch_id)?;
+    validate_approval_id(approval_id)?;
+    if decided_at < 0 {
+        return Err(eyre!(
+            "approval decided_at must be non-negative Unix seconds"
+        ));
+    }
+    let mut batch = load_batch(workspace, batch_id)?;
     ensure_draft(&batch)?;
     let mut items = load_batch_items(workspace, &batch)?;
+    let expected_subject =
+        review_approval_subject_digest(&batch, &items, decisions, approval_action, reviewer)?;
+    if expected_subject != approval_subject_digest {
+        return Err(eyre!(
+            "conflict review approval subject does not match the locked batch state"
+        ));
+    }
+    let approval_subject_digest = hex_digest(&approval_subject_digest);
     let mut by_id = BTreeMap::new();
     for decision in decisions {
         if by_id
@@ -589,7 +823,7 @@ pub fn save_human_decisions(
         }
     }
 
-    let decided_at = semantic::now_unix_seconds().to_string();
+    let decided_at = decided_at.to_string();
     let mut changed = Vec::new();
     for item in &mut items {
         let Some(decision) = by_id.remove(&item.conflict_id) else {
@@ -624,16 +858,24 @@ pub fn save_human_decisions(
                 && item.keep == keep
                 && item.effective_at == effective_at
                 && item.human_reason == decision.reason
-                && item.human_decided_by.as_deref() == Some(reviewer);
+                && item.human_approval_id.as_deref() == Some(approval_id)
+                && item.human_approval_action.as_deref() == Some(approval_action)
+                && item.human_approval_subject_digest.as_deref()
+                    == Some(approval_subject_digest.as_str())
+                && item.human_decided_at.as_deref() == Some(decided_at.as_str());
             if unchanged {
                 continue;
             }
         }
+        item.ledger_version = CURRENT_LEDGER_VERSION;
         item.decision = Some(decision.decision);
         item.keep = keep;
         item.effective_at = effective_at;
         item.human_reason = decision.reason;
         item.human_decided_by = Some(reviewer.to_string());
+        item.human_approval_id = Some(approval_id.to_string());
+        item.human_approval_action = Some(approval_action.to_string());
+        item.human_approval_subject_digest = Some(approval_subject_digest.clone());
         item.human_decided_at = Some(decided_at.clone());
         item.human_revision = item
             .human_revision
@@ -643,6 +885,22 @@ pub fn save_human_decisions(
     }
     if !by_id.is_empty() {
         return Err(eyre!("human decisions contain unknown conflicts"));
+    }
+
+    if changed.is_empty() {
+        return Ok(0);
+    }
+    ensure_approval_id_unused(workspace, approval_id)?;
+
+    if batch.ledger_version == LEGACY_LEDGER_VERSION {
+        batch.ledger_version = CURRENT_LEDGER_VERSION;
+        batch.final_approval_id = None;
+        batch.final_approval_subject_digest = None;
+        write_existing_regular(
+            &batch_manifest_path(workspace, &batch.id)?,
+            &render_batch(&batch),
+            "conflict batch",
+        )?;
     }
 
     for item in &changed {
@@ -673,6 +931,12 @@ pub fn plan_batch(
 ) -> Result<BatchPlan> {
     let batch = load_batch(workspace, batch_id)?;
     ensure_draft(&batch)?;
+    if batch.ledger_version != CURRENT_LEDGER_VERSION {
+        return Err(eyre!(
+            "conflict batch {} is a legacy-unanchored draft; re-attest every decision with durable approvals before planning",
+            batch.id
+        ));
+    }
     let items = load_batch_items(workspace, &batch)?;
     let current = current_conflicts
         .iter()
@@ -705,6 +969,19 @@ pub fn plan_batch(
                 batch.id
             )
         })?;
+        if item.ledger_version != CURRENT_LEDGER_VERSION || item.human_approval_id.is_none() {
+            return Err(eyre!(
+                "conflict {} has no anchored human decision; batch {} is not ready",
+                item.conflict_id,
+                batch.id
+            ));
+        }
+        if item.human_approval_action.is_none() || item.human_approval_subject_digest.is_none() {
+            return Err(eyre!(
+                "conflict {} has incomplete approval binding metadata",
+                item.conflict_id
+            ));
+        }
         if item.human_decided_by.is_none() || item.human_decided_at.is_none() {
             return Err(eyre!(
                 "conflict {} has incomplete human review metadata",
@@ -739,12 +1016,17 @@ pub fn inspect_batch(
             .into_iter()
             .map(|item| {
                 let risk = item.review_risk();
+                let approval_status = item.approval_status();
                 BatchItemStatus {
                     conflict_id: item.conflict_id,
                     evidence_hash: item.evidence_hash,
                     state: ItemState::Applied,
                     decision: item.decision,
                     risk,
+                    approval_status,
+                    approval_id: item.human_approval_id,
+                    approval_action: item.human_approval_action,
+                    approval_subject_digest: item.human_approval_subject_digest,
                 }
             })
             .collect::<Vec<_>>();
@@ -753,6 +1035,13 @@ pub fn inspect_batch(
             digest: batch.approved_digest.clone(),
             ready: false,
             items: statuses,
+            approval_status: batch.approval_status(),
+            approval_id: batch.final_approval_id.clone(),
+            approval_action: batch
+                .final_approval_id
+                .as_ref()
+                .map(|_| "apply".to_string()),
+            approval_subject_digest: batch.final_approval_subject_digest.clone(),
             batch,
         });
     }
@@ -774,6 +1063,10 @@ pub fn inspect_batch(
             } else if item.decision.is_some()
                 && item.human_decided_by.is_some()
                 && item.human_decided_at.is_some()
+                && item.ledger_version == CURRENT_LEDGER_VERSION
+                && item.human_approval_id.is_some()
+                && item.human_approval_action.is_some()
+                && item.human_approval_subject_digest.is_some()
             {
                 ItemState::HumanDecided
             } else {
@@ -785,6 +1078,10 @@ pub fn inspect_batch(
                 state,
                 decision: item.decision,
                 risk: item.review_risk(),
+                approval_status: item.approval_status(),
+                approval_id: item.human_approval_id.clone(),
+                approval_action: item.human_approval_action.clone(),
+                approval_subject_digest: item.human_approval_subject_digest.clone(),
             }
         })
         .collect::<Vec<_>>();
@@ -798,6 +1095,13 @@ pub fn inspect_batch(
         None
     };
     Ok(BatchStatus {
+        approval_status: batch.approval_status(),
+        approval_id: batch.final_approval_id.clone(),
+        approval_action: batch
+            .final_approval_id
+            .as_ref()
+            .map(|_| "apply".to_string()),
+        approval_subject_digest: batch.final_approval_subject_digest.clone(),
         batch,
         items: statuses,
         ready,
@@ -986,9 +1290,78 @@ fn validate_selected_outcome(workspace: &Workspace, item: &ConflictBatchItem) ->
     Ok(())
 }
 
-pub fn mark_batch_applied(workspace: &Workspace, plan: &BatchPlan, approver: &str) -> Result<()> {
+pub fn mark_batch_applied_anchored(
+    workspace: &Workspace,
+    plan: &BatchPlan,
+    approver: &str,
+    approval_id: &str,
+    approval_subject_digest: [u8; 32],
+    approved_at: i64,
+) -> Result<()> {
     validate_actor(approver, "approver")?;
-    let applied_at = semantic::now_unix_seconds().to_string();
+    validate_approval_id(approval_id)?;
+    if approved_at < 0 {
+        return Err(eyre!(
+            "approval approved_at must be non-negative Unix seconds"
+        ));
+    }
+    if plan.batch.ledger_version != CURRENT_LEDGER_VERSION {
+        return Err(eyre!(
+            "legacy conflict batch {} cannot be applied without re-attestation",
+            plan.batch.id
+        ));
+    }
+    ensure_draft(&plan.batch)?;
+    if plan.items.iter().any(|planned| {
+        planned.item.ledger_version != CURRENT_LEDGER_VERSION
+            || planned.item.human_approval_id.is_none()
+            || planned.item.human_approval_action.is_none()
+            || planned.item.human_approval_subject_digest.is_none()
+    }) {
+        return Err(eyre!(
+            "conflict batch {} contains an unanchored human decision",
+            plan.batch.id
+        ));
+    }
+    let current_batch = load_batch(workspace, &plan.batch.id)?;
+    if current_batch != plan.batch {
+        return Err(eyre!(
+            "conflict batch {} changed after it was planned",
+            plan.batch.id
+        ));
+    }
+    let mut current_items = load_batch_items(workspace, &current_batch)?;
+    current_items.sort_by(|left, right| left.conflict_id.cmp(&right.conflict_id));
+    let mut planned_items = plan
+        .items
+        .iter()
+        .map(|planned| planned.item.clone())
+        .collect::<Vec<_>>();
+    planned_items.sort_by(|left, right| left.conflict_id.cmp(&right.conflict_id));
+    if current_items != planned_items {
+        return Err(eyre!(
+            "conflict batch {} items changed after they were planned",
+            plan.batch.id
+        ));
+    }
+    let digest_items = planned_items.iter().collect::<Vec<_>>();
+    let expected_digest = review_digest_items(&plan.batch, &digest_items);
+    if plan.digest != expected_digest {
+        return Err(eyre!(
+            "conflict batch {} plan digest is inconsistent with its decisions",
+            plan.batch.id
+        ));
+    }
+    let expected_subject = apply_approval_subject_digest(plan, approver)?;
+    if expected_subject != approval_subject_digest {
+        return Err(eyre!(
+            "conflict apply approval subject does not match the locked batch plan"
+        ));
+    }
+    let approval_subject_digest = hex_digest(&approval_subject_digest);
+    ensure_approval_id_unused(workspace, approval_id)?;
+
+    let applied_at = approved_at.to_string();
     for planned in &plan.items {
         let mut event = HistoryEvent::from_item(
             "applied",
@@ -997,6 +1370,9 @@ pub fn mark_batch_applied(workspace: &Workspace, plan: &BatchPlan, approver: &st
             planned.item.human_reason.as_deref(),
         );
         event.occurred_at = applied_at.clone();
+        event.approval_id = Some(approval_id.to_string());
+        event.approval_action = Some("apply".to_string());
+        event.approval_subject_digest = Some(approval_subject_digest.clone());
         event.review_digest = Some(plan.digest.clone());
         event.body_refs = planned
             .item
@@ -1015,6 +1391,8 @@ pub fn mark_batch_applied(workspace: &Workspace, plan: &BatchPlan, approver: &st
     batch.state = BatchState::Applied;
     batch.approved_digest = Some(plan.digest.clone());
     batch.final_approved_by = Some(approver.to_string());
+    batch.final_approval_id = Some(approval_id.to_string());
+    batch.final_approval_subject_digest = Some(approval_subject_digest);
     batch.applied_at = Some(applied_at);
     write_existing_regular(
         &batch_manifest_path(workspace, &batch.id)?,
@@ -1026,6 +1404,31 @@ pub fn mark_batch_applied(workspace: &Workspace, plan: &BatchPlan, approver: &st
 pub fn archive_current_decision(workspace: &Workspace, conflict_id: &str) -> Result<bool> {
     validate_id(conflict_id, "conflict")?;
     let source = workspace.conflicts_dir().join(format!("{conflict_id}.md"));
+    match transaction::transaction_path_entry(&source)? {
+        transaction::TransactionPathEntry::Regular { bytes, .. } => {
+            let raw = String::from_utf8(bytes).wrap_err_with(|| {
+                format!("conflict decision {} is not valid UTF-8", source.display())
+            })?;
+            let event_id = semantic::strong_id("event", &format!("legacy\n{conflict_id}\n{raw}"));
+            let dir = history_conflict_dir(workspace, conflict_id)?;
+            workspace::ensure_regular_directory(&dir, "conflict history")?;
+            let target = dir.join(format!("{event_id}.md"));
+            write_new_or_identical(&target, &raw, "conflict history")?;
+            transaction::remove_owned_file(&source).wrap_err_with(|| {
+                format!("failed to archive conflict decision {}", source.display())
+            })?;
+            return Ok(true);
+        }
+        transaction::TransactionPathEntry::Absent => return Ok(false),
+        transaction::TransactionPathEntry::Symlink { .. }
+        | transaction::TransactionPathEntry::Directory => {
+            return Err(eyre!(
+                "conflict decision path {} must be a regular file",
+                source.display()
+            ));
+        }
+        transaction::TransactionPathEntry::Live => {}
+    }
     match fs::symlink_metadata(&source) {
         Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_file() => Err(eyre!(
             "conflict decision path {} must be a regular file",
@@ -1038,7 +1441,7 @@ pub fn archive_current_decision(workspace: &Workspace, conflict_id: &str) -> Res
             workspace::ensure_regular_directory(&dir, "conflict history")?;
             let target = dir.join(format!("{event_id}.md"));
             write_new_or_identical(&target, &raw, "conflict history")?;
-            fs::remove_file(&source).wrap_err_with(|| {
+            transaction::remove_owned_file(&source).wrap_err_with(|| {
                 format!("failed to archive conflict decision {}", source.display())
             })?;
             Ok(true)
@@ -1100,6 +1503,23 @@ pub fn history(
             let (fields, _) = frontmatter::split_document(&raw)?;
             let event = frontmatter::get_optional_scalar(&fields, "event")?
                 .unwrap_or_else(|| "legacy-decision".to_string());
+            let ledger_version = frontmatter::get_optional_scalar(&fields, "version")?
+                .as_deref()
+                .map(str::parse::<u32>)
+                .transpose()
+                .map_err(|_| eyre!("conflict history version must be an unsigned integer"))?;
+            let approval_id = frontmatter::get_optional_scalar(&fields, "approval_id")?;
+            let approval_action = frontmatter::get_optional_scalar(&fields, "approval_action")?;
+            let approval_subject_digest =
+                frontmatter::get_optional_scalar(&fields, "approval_subject_digest")?;
+            let approval_status = match ledger_version {
+                None | Some(LEGACY_LEDGER_VERSION) => ApprovalAnchorStatus::LegacyUnanchored,
+                Some(CURRENT_LEDGER_VERSION) if approval_id.is_some() => {
+                    ApprovalAnchorStatus::Anchored
+                }
+                Some(CURRENT_LEDGER_VERSION) => ApprovalAnchorStatus::Unanchored,
+                Some(_) => ApprovalAnchorStatus::Unanchored,
+            };
             summaries.push(HistorySummary {
                 path: path.display().to_string(),
                 event,
@@ -1127,6 +1547,11 @@ pub fn history(
                     .map(str::parse::<u64>)
                     .transpose()
                     .map_err(|_| eyre!("human_revision must be an unsigned integer"))?,
+                ledger_version,
+                approval_status,
+                approval_id,
+                approval_action,
+                approval_subject_digest,
             });
         }
     }
@@ -1170,8 +1595,16 @@ fn history_event_order(event: &str) -> u8 {
     }
 }
 
-pub fn ensure_not_protected(workspace: &Workspace, memory_id: &str) -> Result<()> {
-    validate_history_append_only(workspace)?;
+pub fn ensure_not_protected_prepared(
+    workspace: &Workspace,
+    prepared_head: Option<&str>,
+    memory_id: &str,
+) -> Result<()> {
+    validate_history_append_only_at(workspace, workspace.root(), prepared_head)?;
+    ensure_not_protected_in_ledger(workspace, memory_id)
+}
+
+fn ensure_not_protected_in_ledger(workspace: &Workspace, memory_id: &str) -> Result<()> {
     let expected = load_reference_expectations(workspace)?;
     if expected.unbound_legacy_records > 0 {
         return Err(eyre!(
@@ -1406,6 +1839,7 @@ fn capture_item(
     fact_refs.sort();
     fact_refs.dedup();
     Ok(ConflictBatchItem {
+        ledger_version: CURRENT_LEDGER_VERSION,
         batch_id: batch_id.to_string(),
         conflict_id: conflict.id.clone(),
         evidence_hash: conflict.evidence_hash.clone(),
@@ -1429,6 +1863,9 @@ fn capture_item(
         effective_at: None,
         human_reason: None,
         human_decided_by: None,
+        human_approval_id: None,
+        human_approval_action: None,
+        human_approval_subject_digest: None,
         human_decided_at: None,
         human_revision: 0,
     })
@@ -1577,7 +2014,49 @@ fn review_digest(batch: &ConflictBatch, items: &[PlannedItem]) -> String {
 }
 
 fn review_digest_items(batch: &ConflictBatch, items: &[&ConflictBatchItem]) -> String {
-    let mut canonical = format!("version:{LEDGER_VERSION}\nbatch:{}", batch.id);
+    if batch.ledger_version == LEGACY_LEDGER_VERSION {
+        return legacy_review_digest_items(batch, items);
+    }
+    let mut items = items.to_vec();
+    items.sort_by(|left, right| left.conflict_id.cmp(&right.conflict_id));
+    let mut canonical = format!("version:{CURRENT_LEDGER_VERSION}\nbatch:{}", batch.id);
+    for item in items {
+        canonical.push_str(&format!(
+            "\nconflict:{}\nevidence:{}\nintrinsic-risk:{}\nrecommended-risk:{}\nreview-risk:{}\nrecommendation:{}\nrecommended-keep:{}\nrecommended-at:{}\nrecommendation-reason:{}\nrecommended-by:{}\nrecommendation-at:{}\nrecommendation-revision:{}\ndecision:{}\nkeep:{}\nat:{}\nhuman-reason:{}\nhuman-approval-id:{}\nhuman-approval-action:{}\nhuman-approval-subject-digest:{}\ndecided-at:{}\nhuman-revision:{}",
+            item.conflict_id,
+            item.evidence_hash,
+            item.risk.label(),
+            item.recommended_risk.map(Risk::label).unwrap_or(""),
+            item.review_risk().label(),
+            item.recommended_decision
+                .map(|decision| decision.to_string())
+                .unwrap_or_default(),
+            item.recommended_keep.as_deref().unwrap_or(""),
+            item.recommended_at.as_deref().unwrap_or(""),
+            item.recommendation_reason.as_deref().unwrap_or(""),
+            item.recommended_by.as_deref().unwrap_or(""),
+            item.recommendation_at.as_deref().unwrap_or(""),
+            item.recommendation_revision,
+            item.decision
+                .map(|decision| decision.to_string())
+                .unwrap_or_else(|| "<missing>".to_string()),
+            item.keep.as_deref().unwrap_or(""),
+            item.effective_at.as_deref().unwrap_or(""),
+            item.human_reason.as_deref().unwrap_or(""),
+            item.human_approval_id.as_deref().unwrap_or("<missing>"),
+            item.human_approval_action.as_deref().unwrap_or("<missing>"),
+            item.human_approval_subject_digest
+                .as_deref()
+                .unwrap_or("<missing>"),
+            item.human_decided_at.as_deref().unwrap_or(""),
+            item.human_revision
+        ));
+    }
+    semantic::strong_id("review", &canonical)
+}
+
+fn legacy_review_digest_items(batch: &ConflictBatch, items: &[&ConflictBatchItem]) -> String {
+    let mut canonical = format!("version:{LEGACY_LEDGER_VERSION}\nbatch:{}", batch.id);
     for item in items {
         canonical.push_str(&format!(
             "\nconflict:{}\nevidence:{}\nintrinsic-risk:{}\nrecommended-risk:{}\nreview-risk:{}\nrecommendation:{}\nrecommended-keep:{}\nrecommended-at:{}\nrecommendation-reason:{}\nrecommended-by:{}\nrecommendation-at:{}\nrecommendation-revision:{}\ndecision:{}\nkeep:{}\nat:{}\nhuman-reason:{}\nhuman:{}\ndecided-at:{}\nhuman-revision:{}",
@@ -1607,6 +2086,447 @@ fn review_digest_items(batch: &ConflictBatch, items: &[&ConflictBatchItem]) -> S
         ));
     }
     semantic::strong_id("review", &canonical)
+}
+
+#[derive(Clone, Debug)]
+struct ReviewApprovalSubjectItem {
+    conflict_id: String,
+    evidence_hash: String,
+    kind: ConflictKind,
+    risk: Risk,
+    recommended_risk: Option<Risk>,
+    memory_ids: Vec<String>,
+    body_refs: Vec<String>,
+    provenance_refs: Vec<String>,
+    fact_refs: Vec<String>,
+    recommended_decision: Option<ConflictDecision>,
+    recommended_keep: Option<String>,
+    recommended_at: Option<String>,
+    recommendation_reason: Option<String>,
+    recommended_by: Option<String>,
+    recommendation_at: Option<String>,
+    recommendation_revision: u64,
+    current_decision: Option<ConflictDecision>,
+    current_keep: Option<String>,
+    current_effective_at: Option<String>,
+    current_human_reason: Option<String>,
+    current_claimed_actor: Option<String>,
+    current_human_decided_at: Option<String>,
+    current_human_approval_id: Option<String>,
+    current_human_approval_action: Option<String>,
+    current_human_approval_subject_digest: Option<String>,
+    current_human_revision: u64,
+    decision: ConflictDecision,
+    keep: Option<String>,
+    effective_at: Option<String>,
+    human_reason: Option<String>,
+}
+
+fn review_subject_digest_from_items(
+    batch_id: &str,
+    action: &str,
+    claimed_actor: &str,
+    mut items: Vec<ReviewApprovalSubjectItem>,
+) -> Result<[u8; 32]> {
+    validate_id(batch_id, "batch")?;
+    validate_review_approval_action(action)?;
+    validate_actor(claimed_actor, "claimed reviewer")?;
+    if items.is_empty() {
+        return Err(eyre!("a conflict review approval must contain a decision"));
+    }
+    items.sort_by(|left, right| left.conflict_id.cmp(&right.conflict_id));
+    if items
+        .windows(2)
+        .any(|pair| pair[0].conflict_id == pair[1].conflict_id)
+    {
+        return Err(eyre!(
+            "a conflict review approval contains the same conflict more than once"
+        ));
+    }
+    match action {
+        "accept" if items.len() != 1 || items[0].decision != ConflictDecision::KeepBoth => {
+            return Err(eyre!(
+                "accept approval must contain exactly one keep-both decision"
+            ));
+        }
+        "resolve" if items.len() != 1 || items[0].decision == ConflictDecision::KeepBoth => {
+            return Err(eyre!(
+                "resolve approval must contain exactly one resolving decision"
+            ));
+        }
+        _ => {}
+    }
+
+    let mut canonical = Vec::new();
+    append_subject_field(&mut canonical, "schema", "rem-conflict-review-subject-v2");
+    append_subject_field(&mut canonical, "action", action);
+    append_subject_field(&mut canonical, "claimed-actor", claimed_actor);
+    append_subject_field(
+        &mut canonical,
+        "target-ledger-version",
+        &CURRENT_LEDGER_VERSION.to_string(),
+    );
+    append_subject_field(&mut canonical, "batch-id", batch_id);
+    append_subject_field(&mut canonical, "decision-count", &items.len().to_string());
+    for item in items {
+        validate_id(&item.conflict_id, "conflict")?;
+        validate_id(&item.evidence_hash, "evidence")?;
+        validate_optional_reason(item.human_reason.as_deref(), "human reason")?;
+        append_subject_field(&mut canonical, "conflict-id", &item.conflict_id);
+        append_subject_field(&mut canonical, "evidence-hash", &item.evidence_hash);
+        append_subject_field(&mut canonical, "kind", item.kind.label());
+        append_subject_field(&mut canonical, "intrinsic-risk", item.risk.label());
+        append_subject_field(
+            &mut canonical,
+            "recommended-risk",
+            item.recommended_risk.map(Risk::label).unwrap_or(""),
+        );
+        append_subject_field(
+            &mut canonical,
+            "review-risk",
+            combined_review_risk(item.risk, item.recommended_risk).label(),
+        );
+        append_sorted_subject_values(&mut canonical, "memory-id", item.memory_ids)?;
+        append_sorted_subject_values(&mut canonical, "body-ref", item.body_refs)?;
+        append_sorted_subject_values(&mut canonical, "provenance-ref", item.provenance_refs)?;
+        append_sorted_subject_values(&mut canonical, "fact-ref", item.fact_refs)?;
+        append_subject_field(
+            &mut canonical,
+            "recommended-decision",
+            &item
+                .recommended_decision
+                .map(|value| value.to_string())
+                .unwrap_or_default(),
+        );
+        append_subject_field(
+            &mut canonical,
+            "recommended-keep",
+            item.recommended_keep.as_deref().unwrap_or(""),
+        );
+        append_subject_field(
+            &mut canonical,
+            "recommended-at",
+            item.recommended_at.as_deref().unwrap_or(""),
+        );
+        append_subject_field(
+            &mut canonical,
+            "recommendation-reason",
+            item.recommendation_reason.as_deref().unwrap_or(""),
+        );
+        append_subject_field(
+            &mut canonical,
+            "recommended-by",
+            item.recommended_by.as_deref().unwrap_or(""),
+        );
+        append_subject_field(
+            &mut canonical,
+            "recommendation-at",
+            item.recommendation_at.as_deref().unwrap_or(""),
+        );
+        append_subject_field(
+            &mut canonical,
+            "recommendation-revision",
+            &item.recommendation_revision.to_string(),
+        );
+        append_subject_field(
+            &mut canonical,
+            "current-human-revision",
+            &item.current_human_revision.to_string(),
+        );
+        append_subject_field(
+            &mut canonical,
+            "current-decision",
+            &item
+                .current_decision
+                .map(|value| value.to_string())
+                .unwrap_or_default(),
+        );
+        append_subject_field(
+            &mut canonical,
+            "current-keep",
+            item.current_keep.as_deref().unwrap_or(""),
+        );
+        append_subject_field(
+            &mut canonical,
+            "current-effective-at",
+            item.current_effective_at.as_deref().unwrap_or(""),
+        );
+        append_subject_field(
+            &mut canonical,
+            "current-human-reason",
+            item.current_human_reason.as_deref().unwrap_or(""),
+        );
+        append_subject_field(
+            &mut canonical,
+            "current-claimed-actor",
+            item.current_claimed_actor.as_deref().unwrap_or(""),
+        );
+        append_subject_field(
+            &mut canonical,
+            "current-human-decided-at",
+            item.current_human_decided_at.as_deref().unwrap_or(""),
+        );
+        append_subject_field(
+            &mut canonical,
+            "current-human-approval-id",
+            item.current_human_approval_id.as_deref().unwrap_or(""),
+        );
+        append_subject_field(
+            &mut canonical,
+            "current-human-approval-action",
+            item.current_human_approval_action.as_deref().unwrap_or(""),
+        );
+        append_subject_field(
+            &mut canonical,
+            "current-human-approval-subject-digest",
+            item.current_human_approval_subject_digest
+                .as_deref()
+                .unwrap_or(""),
+        );
+        append_subject_field(
+            &mut canonical,
+            "expected-recommendation-revision",
+            &item.recommendation_revision.to_string(),
+        );
+        append_subject_field(
+            &mut canonical,
+            "expected-human-revision",
+            &item.current_human_revision.to_string(),
+        );
+        let result_revision = item
+            .current_human_revision
+            .checked_add(1)
+            .ok_or_else(|| eyre!("human decision revision overflow"))?;
+        append_subject_field(
+            &mut canonical,
+            "result-human-revision",
+            &result_revision.to_string(),
+        );
+        append_subject_field(&mut canonical, "decision", item.decision.label());
+        append_subject_field(&mut canonical, "keep", item.keep.as_deref().unwrap_or(""));
+        append_subject_field(
+            &mut canonical,
+            "effective-at",
+            item.effective_at.as_deref().unwrap_or(""),
+        );
+        append_subject_field(
+            &mut canonical,
+            "human-reason",
+            item.human_reason.as_deref().unwrap_or(""),
+        );
+    }
+    Ok(domain_sha256(
+        b"rem\0conflict-review-approval-subject\0v2\0",
+        &canonical,
+    ))
+}
+
+fn combined_review_risk(risk: Risk, recommended_risk: Option<Risk>) -> Risk {
+    match (risk, recommended_risk) {
+        (Risk::Critical, _) | (_, Some(Risk::Critical)) => Risk::Critical,
+        (Risk::Uncertain, _) | (_, Some(Risk::Uncertain)) => Risk::Uncertain,
+        _ => Risk::Normal,
+    }
+}
+
+fn append_sorted_subject_values(
+    target: &mut Vec<u8>,
+    key: &str,
+    mut values: Vec<String>,
+) -> Result<()> {
+    values.sort();
+    if values.windows(2).any(|pair| pair[0] == pair[1]) {
+        return Err(eyre!("approval subject {key} values must be unique"));
+    }
+    append_subject_field(target, &format!("{key}-count"), &values.len().to_string());
+    for value in values {
+        append_subject_field(target, key, &value);
+    }
+    Ok(())
+}
+
+pub fn review_approval_subject_digest(
+    batch: &ConflictBatch,
+    items: &[ConflictBatchItem],
+    decisions: &[HumanDecisionInput],
+    action: &str,
+    claimed_actor: &str,
+) -> Result<[u8; 32]> {
+    validate_review_approval_action(action)?;
+    validate_actor(claimed_actor, "claimed reviewer")?;
+    if decisions.is_empty() {
+        return Err(eyre!("a conflict review approval must contain a decision"));
+    }
+    let declared = batch.conflict_ids.iter().cloned().collect::<BTreeSet<_>>();
+    let mut by_id = BTreeMap::new();
+    for item in items {
+        if item.batch_id != batch.id || !declared.contains(&item.conflict_id) {
+            return Err(eyre!(
+                "conflict item {} does not belong to batch {}",
+                item.conflict_id,
+                batch.id
+            ));
+        }
+        if by_id.insert(item.conflict_id.clone(), item).is_some() {
+            return Err(eyre!(
+                "duplicate conflict item {} in approval subject",
+                item.conflict_id
+            ));
+        }
+    }
+    if by_id.keys().cloned().collect::<BTreeSet<_>>() != declared {
+        return Err(eyre!(
+            "approval subject item set does not match batch {}",
+            batch.id
+        ));
+    }
+    let mut decisions_by_id = BTreeMap::new();
+    for decision in decisions {
+        if decisions_by_id
+            .insert(decision.conflict_id.clone(), decision)
+            .is_some()
+        {
+            return Err(eyre!(
+                "duplicate human decision for conflict {}",
+                decision.conflict_id
+            ));
+        }
+    }
+
+    let mut subject_items = Vec::with_capacity(decisions_by_id.len());
+    for (conflict_id, decision) in decisions_by_id {
+        let item = by_id.get(&conflict_id).ok_or_else(|| {
+            eyre!(
+                "human decision references conflict {conflict_id} outside batch {}",
+                batch.id
+            )
+        })?;
+        if decision.expected_recommendation_revision != item.recommendation_revision
+            || decision.expected_human_revision != item.human_revision
+        {
+            return Err(eyre!(
+                "conflict {conflict_id} changed before its approval subject was constructed"
+            ));
+        }
+        validate_optional_reason(decision.reason.as_deref(), "human reason")?;
+        let (keep, effective_at) = validate_choice(
+            item,
+            decision.decision,
+            decision.keep.as_deref(),
+            decision.effective_at,
+        )?;
+        subject_items.push(ReviewApprovalSubjectItem {
+            conflict_id,
+            evidence_hash: item.evidence_hash.clone(),
+            kind: item.kind,
+            risk: item.risk,
+            recommended_risk: item.recommended_risk,
+            memory_ids: item.memory_ids.clone(),
+            body_refs: item.body_refs.clone(),
+            provenance_refs: item.provenance_refs.clone(),
+            fact_refs: item.fact_refs.clone(),
+            recommended_decision: item.recommended_decision,
+            recommended_keep: item.recommended_keep.clone(),
+            recommended_at: item.recommended_at.clone(),
+            recommendation_reason: item.recommendation_reason.clone(),
+            recommended_by: item.recommended_by.clone(),
+            recommendation_at: item.recommendation_at.clone(),
+            recommendation_revision: item.recommendation_revision,
+            current_decision: item.decision,
+            current_keep: item.keep.clone(),
+            current_effective_at: item.effective_at.clone(),
+            current_human_reason: item.human_reason.clone(),
+            current_claimed_actor: item.human_decided_by.clone(),
+            current_human_decided_at: item.human_decided_at.clone(),
+            current_human_approval_id: item.human_approval_id.clone(),
+            current_human_approval_action: item.human_approval_action.clone(),
+            current_human_approval_subject_digest: item.human_approval_subject_digest.clone(),
+            current_human_revision: item.human_revision,
+            decision: decision.decision,
+            keep,
+            effective_at: effective_at.map(|value| value.to_string()),
+            human_reason: decision.reason.clone(),
+        });
+    }
+    review_subject_digest_from_items(&batch.id, action, claimed_actor, subject_items)
+}
+
+pub fn apply_approval_subject_digest(plan: &BatchPlan, claimed_actor: &str) -> Result<[u8; 32]> {
+    let items = plan
+        .items
+        .iter()
+        .map(|planned| {
+            Ok((
+                planned.item.conflict_id.clone(),
+                planned.item.human_approval_id.clone().ok_or_else(|| {
+                    eyre!(
+                        "conflict {} is missing its human approval id",
+                        planned.item.conflict_id
+                    )
+                })?,
+            ))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    apply_subject_digest_from_parts(&plan.batch.id, &plan.digest, claimed_actor, items)
+}
+
+fn apply_subject_digest_from_parts(
+    batch_id: &str,
+    review_digest: &str,
+    claimed_actor: &str,
+    mut items: Vec<(String, String)>,
+) -> Result<[u8; 32]> {
+    validate_id(batch_id, "batch")?;
+    validate_id(review_digest, "review")?;
+    validate_actor(claimed_actor, "claimed approver")?;
+    if items.is_empty() {
+        return Err(eyre!("a conflict apply approval must contain an item"));
+    }
+    items.sort_by(|left, right| left.0.cmp(&right.0));
+    if items.windows(2).any(|pair| pair[0].0 == pair[1].0) {
+        return Err(eyre!(
+            "a conflict apply approval contains the same conflict more than once"
+        ));
+    }
+    let mut canonical = Vec::new();
+    append_subject_field(&mut canonical, "schema", "rem-conflict-apply-subject-v1");
+    append_subject_field(&mut canonical, "claimed-actor", claimed_actor);
+    append_subject_field(
+        &mut canonical,
+        "ledger-version",
+        &CURRENT_LEDGER_VERSION.to_string(),
+    );
+    append_subject_field(&mut canonical, "batch-id", batch_id);
+    append_subject_field(&mut canonical, "review-digest", review_digest);
+    append_subject_field(&mut canonical, "item-count", &items.len().to_string());
+    for (conflict_id, approval_id) in items {
+        validate_id(&conflict_id, "conflict")?;
+        validate_approval_id(&approval_id)?;
+        append_subject_field(&mut canonical, "conflict-id", &conflict_id);
+        append_subject_field(&mut canonical, "human-approval-id", &approval_id);
+    }
+    Ok(domain_sha256(
+        b"rem\0conflict-apply-approval-subject\0v1\0",
+        &canonical,
+    ))
+}
+
+fn append_subject_field(target: &mut Vec<u8>, key: &str, value: &str) {
+    target.extend_from_slice(key.len().to_string().as_bytes());
+    target.push(b':');
+    target.extend_from_slice(key.as_bytes());
+    target.push(b'=');
+    target.extend_from_slice(value.len().to_string().as_bytes());
+    target.push(b':');
+    target.extend_from_slice(value.as_bytes());
+    target.push(b'\n');
+}
+
+fn domain_sha256(domain: &[u8], canonical: &[u8]) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(domain);
+    hasher.update(canonical);
+    hasher.finalize().into()
 }
 
 fn body_hash(memory: &Memory) -> String {
@@ -1668,8 +2588,17 @@ fn load_reference_expectations(workspace: &Workspace) -> Result<ReferenceExpecta
     let mut histories = Vec::<StructuredHistory>::new();
     let mut legacy_records = Vec::<(String, String)>::new();
     let root = workspace.conflicts_dir();
-    if !root.exists() {
-        return Ok(expected);
+    match transaction::transaction_path_entry(&root)? {
+        transaction::TransactionPathEntry::Live if !root.exists() => return Ok(expected),
+        transaction::TransactionPathEntry::Live | transaction::TransactionPathEntry::Directory => {}
+        transaction::TransactionPathEntry::Absent => return Ok(expected),
+        transaction::TransactionPathEntry::Regular { .. }
+        | transaction::TransactionPathEntry::Symlink { .. } => {
+            return Err(eyre!(
+                "conflict ledger path {} must be a regular directory",
+                root.display()
+            ));
+        }
     }
     let mut paths = Vec::new();
     collect_markdown_files(&root, &mut paths)?;
@@ -1728,6 +2657,70 @@ fn load_reference_expectations(workspace: &Workspace) -> Result<ReferenceExpecta
         }
     }
     validate_ledger_links(&batches, &items, &histories)?;
+    let mut approval_references = BTreeSet::new();
+    for history in histories
+        .iter()
+        .filter(|history| history.event == "human-decided")
+    {
+        let Some(approval_id) = history.approval_id.as_ref() else {
+            continue;
+        };
+        let action = history
+            .approval_action
+            .clone()
+            .ok_or_else(|| eyre!("anchored human history is missing its approval action"))?;
+        let digest = parse_sha256_digest(
+            history
+                .approval_subject_digest
+                .as_deref()
+                .ok_or_else(|| eyre!("anchored human history is missing its subject digest"))?,
+            "human approval subject digest",
+        )?;
+        approval_references.insert(LedgerApprovalReference {
+            approval_id: approval_id.clone(),
+            purpose: LedgerApprovalPurpose::HumanDecision,
+            batch_id: history.batch_id.clone(),
+            approval_action: action,
+            approval_subject_digest: digest,
+            issued_at: parse_i64(&history.occurred_at)?,
+        });
+    }
+    for batch in batches.values() {
+        let Some(approval_id) = batch.final_approval_id.as_ref() else {
+            continue;
+        };
+        let digest = parse_sha256_digest(
+            batch
+                .final_approval_subject_digest
+                .as_deref()
+                .ok_or_else(|| {
+                    eyre!("anchored applied batch is missing its approval subject digest")
+                })?,
+            "apply approval subject digest",
+        )?;
+        approval_references.insert(LedgerApprovalReference {
+            approval_id: approval_id.clone(),
+            purpose: LedgerApprovalPurpose::BatchApply,
+            batch_id: batch.id.clone(),
+            approval_action: "apply".to_string(),
+            approval_subject_digest: digest,
+            issued_at: parse_i64(
+                batch
+                    .applied_at
+                    .as_deref()
+                    .ok_or_else(|| eyre!("applied batch is missing its timestamp"))?,
+            )?,
+        });
+    }
+    expected.approval_references = approval_references.into_iter().collect();
+    expected.applied_v2_batch_ids = batches
+        .values()
+        .filter(|batch| {
+            batch.ledger_version == LEGACY_LEDGER_VERSION && batch.state == BatchState::Applied
+        })
+        .map(|batch| batch.id.clone())
+        .collect();
+    expected.applied_v2_batch_ids.sort();
     expected.applied_batch_ids = batches
         .values()
         .filter(|batch| batch.state == BatchState::Applied)
@@ -1784,40 +2777,60 @@ fn load_reference_expectations(workspace: &Workspace) -> Result<ReferenceExpecta
     Ok(expected)
 }
 
+pub fn referenced_approval_ids(workspace: &Workspace) -> Result<Vec<LedgerApprovalReference>> {
+    Ok(load_reference_expectations(workspace)?.approval_references)
+}
+
+pub fn expected_approval_links(workspace: &Workspace) -> Result<Vec<LedgerProofLink>> {
+    referenced_approval_ids(workspace)?
+        .into_iter()
+        .map(|reference| {
+            let kind = match reference.approval_action.as_str() {
+                "batch-review" => ProofKind::ConflictReview,
+                "accept" => ProofKind::ConflictAccept,
+                "resolve" => ProofKind::ConflictResolve,
+                "apply" => ProofKind::ConflictApply,
+                action => {
+                    return Err(eyre!(
+                        "conflict ledger references unsupported approval action {action:?}"
+                    ));
+                }
+            };
+            Ok(LedgerProofLink {
+                proof_id: reference.approval_id,
+                kind,
+                subject_id: reference.batch_id,
+                subject_digest: reference.approval_subject_digest,
+                issued_at: reference.issued_at,
+            })
+        })
+        .collect()
+}
+
+pub fn applied_v2_batch_ids(workspace: &Workspace) -> Result<Vec<String>> {
+    Ok(load_reference_expectations(workspace)?.applied_v2_batch_ids)
+}
+
+fn ensure_approval_id_unused(workspace: &Workspace, approval_id: &str) -> Result<()> {
+    if load_reference_expectations(workspace)?
+        .approval_references
+        .iter()
+        .any(|reference| reference.approval_id == approval_id)
+    {
+        return Err(eyre!(
+            "approval id {approval_id} is already referenced by the conflict ledger"
+        ));
+    }
+    Ok(())
+}
+
 fn parse_history_record(
     workspace: &Workspace,
     path: &Path,
     raw: &str,
     fields: &frontmatter::Frontmatter,
 ) -> Result<StructuredHistory> {
-    validate_fields(
-        fields,
-        &[
-            "record_type",
-            "version",
-            "event",
-            "batch_id",
-            "conflict_id",
-            "evidence_hash",
-            "risk",
-            "recommended_risk",
-            "memory_ids",
-            "body_refs",
-            "provenance_refs",
-            "fact_refs",
-            "decision",
-            "keep",
-            "effective_at",
-            "actor",
-            "reason",
-            "occurred_at",
-            "review_digest",
-            "recommendation_revision",
-            "human_revision",
-        ],
-    )?;
-    require_value(fields, "record_type", "conflict-history")?;
-    require_value(fields, "version", LEDGER_VERSION)?;
+    let ledger_version = parse_ledger_version(fields)?;
     let event = required_scalar(fields, "event")?;
     if !matches!(
         event.as_str(),
@@ -1825,6 +2838,41 @@ fn parse_history_record(
     ) {
         return Err(eyre!("unknown conflict history event {event:?}"));
     }
+    let mut allowed = vec![
+        "record_type",
+        "version",
+        "event",
+        "batch_id",
+        "conflict_id",
+        "evidence_hash",
+        "risk",
+        "recommended_risk",
+        "memory_ids",
+        "body_refs",
+        "provenance_refs",
+        "fact_refs",
+        "decision",
+        "keep",
+        "effective_at",
+        "actor",
+        "reason",
+        "occurred_at",
+        "review_digest",
+        "recommendation_revision",
+        "human_revision",
+    ];
+    if ledger_version == CURRENT_LEDGER_VERSION
+        && matches!(event.as_str(), "human-decided" | "applied")
+    {
+        allowed.push("approval_id");
+        allowed.push("approval_action");
+        allowed.push("approval_subject_digest");
+        require_field(fields, "approval_id")?;
+        require_field(fields, "approval_action")?;
+        require_field(fields, "approval_subject_digest")?;
+    }
+    validate_fields(fields, &allowed)?;
+    require_value(fields, "record_type", "conflict-history")?;
     let batch_id = required_scalar(fields, "batch_id")?;
     validate_id(&batch_id, "batch")?;
     let conflict_id = required_scalar(fields, "conflict_id")?;
@@ -1902,6 +2950,42 @@ fn parse_history_record(
     if let Some(actor) = actor.as_deref() {
         validate_actor(actor, "history actor")?;
     }
+    let approval_id = if ledger_version == CURRENT_LEDGER_VERSION
+        && matches!(event.as_str(), "human-decided" | "applied")
+    {
+        Some(required_scalar(fields, "approval_id")?)
+    } else {
+        None
+    };
+    if let Some(approval_id) = approval_id.as_deref() {
+        validate_approval_id(approval_id)?;
+    }
+    let approval_action = if ledger_version == CURRENT_LEDGER_VERSION
+        && matches!(event.as_str(), "human-decided" | "applied")
+    {
+        Some(required_scalar(fields, "approval_action")?)
+    } else {
+        None
+    };
+    if let Some(action) = approval_action.as_deref() {
+        if event == "applied" {
+            if action != "apply" {
+                return Err(eyre!("applied approval action must be \"apply\""));
+            }
+        } else {
+            validate_review_approval_action(action)?;
+        }
+    }
+    let approval_subject_digest = if ledger_version == CURRENT_LEDGER_VERSION
+        && matches!(event.as_str(), "human-decided" | "applied")
+    {
+        Some(required_scalar(fields, "approval_subject_digest")?)
+    } else {
+        None
+    };
+    if let Some(digest) = approval_subject_digest.as_deref() {
+        parse_sha256_digest(digest, "history approval subject digest")?;
+    }
     let reason = frontmatter::get_optional_scalar(fields, "reason")?;
     validate_optional_reason(reason.as_deref(), "history reason")?;
     let occurred_at = required_time(fields, "occurred_at")?;
@@ -1921,6 +3005,7 @@ fn parse_history_record(
         .transpose()
         .map_err(|_| eyre!("human_revision must be an unsigned integer"))?;
     Ok(StructuredHistory {
+        ledger_version,
         event,
         batch_id,
         conflict_id,
@@ -1935,6 +3020,9 @@ fn parse_history_record(
         keep: frontmatter::get_optional_scalar(fields, "keep")?,
         effective_at,
         actor,
+        approval_id,
+        approval_action,
+        approval_subject_digest,
         reason,
         occurred_at,
         review_digest,
@@ -1959,6 +3047,13 @@ fn validate_ledger_links(
         }
         if item.batch_id != *batch_id || item.conflict_id != *conflict_id {
             return Err(eyre!("conflict batch item key does not match its contents"));
+        }
+        if batch.ledger_version == LEGACY_LEDGER_VERSION
+            && item.ledger_version != LEGACY_LEDGER_VERSION
+        {
+            return Err(eyre!(
+                "legacy conflict batch {batch_id} cannot contain a newer item schema"
+            ));
         }
     }
 
@@ -1993,6 +3088,34 @@ fn validate_ledger_links(
                     batch.id
                 ));
             }
+            match batch.ledger_version {
+                LEGACY_LEDGER_VERSION
+                    if ordered_items
+                        .iter()
+                        .all(|item| item.ledger_version == LEGACY_LEDGER_VERSION) => {}
+                CURRENT_LEDGER_VERSION
+                    if batch.final_approval_id.is_some()
+                        && batch.final_approval_subject_digest.is_some()
+                        && ordered_items.iter().all(|item| {
+                            item.ledger_version == CURRENT_LEDGER_VERSION
+                                && item.human_approval_id.is_some()
+                                && item.human_approval_action.is_some()
+                                && item.human_approval_subject_digest.is_some()
+                        }) => {}
+                LEGACY_LEDGER_VERSION => {
+                    return Err(eyre!(
+                        "applied legacy conflict batch {} contains a non-legacy item",
+                        batch.id
+                    ));
+                }
+                CURRENT_LEDGER_VERSION => {
+                    return Err(eyre!(
+                        "applied conflict batch {} contains an unanchored decision",
+                        batch.id
+                    ));
+                }
+                _ => unreachable!("ledger versions are checked while parsing"),
+            }
             let mut digest_items = ordered_items;
             digest_items.sort_by(|left, right| left.conflict_id.cmp(&right.conflict_id));
             let digest = review_digest_items(batch, &digest_items);
@@ -2001,6 +3124,48 @@ fn validate_ledger_links(
                     "applied conflict batch {} review digest does not match its frozen decisions",
                     batch.id
                 ));
+            }
+            if batch.ledger_version == CURRENT_LEDGER_VERSION {
+                let approver = batch.final_approved_by.as_deref().ok_or_else(|| {
+                    eyre!(
+                        "applied conflict batch {} is missing its approver",
+                        batch.id
+                    )
+                })?;
+                let stored_subject = parse_sha256_digest(
+                    batch
+                        .final_approval_subject_digest
+                        .as_deref()
+                        .ok_or_else(|| {
+                            eyre!(
+                                "applied conflict batch {} is missing its approval subject digest",
+                                batch.id
+                            )
+                        })?,
+                    "apply approval subject digest",
+                )?;
+                let apply_items = digest_items
+                    .iter()
+                    .map(|item| {
+                        Ok((
+                            item.conflict_id.clone(),
+                            item.human_approval_id.clone().ok_or_else(|| {
+                                eyre!(
+                                    "applied conflict {} is missing its human approval id",
+                                    item.conflict_id
+                                )
+                            })?,
+                        ))
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                let recomputed_subject =
+                    apply_subject_digest_from_parts(&batch.id, &digest, approver, apply_items)?;
+                if recomputed_subject != stored_subject {
+                    return Err(eyre!(
+                        "applied conflict batch {} approval subject does not match its exact frozen review",
+                        batch.id
+                    ));
+                }
             }
         }
 
@@ -2037,10 +3202,15 @@ fn validate_ledger_links(
                         && history.keep.is_none()
                         && history.effective_at.is_none()
                         && history.reason.is_none()
+                        && history.approval_id.is_none()
+                        && history.approval_action.is_none()
+                        && history.approval_subject_digest.is_none()
                         && history.review_digest.is_none()
                         && history.recommendation_revision.is_none()
                         && history.human_revision.is_none()
                         && history.occurred_at == batch.created_at
+                        && (batch.ledger_version == CURRENT_LEDGER_VERSION
+                            || history.ledger_version == LEGACY_LEDGER_VERSION)
                 })
             {
                 return Err(eyre!(
@@ -2064,6 +3234,9 @@ fn validate_ledger_links(
             )?;
             if recommendations.iter().any(|history| {
                 history.human_revision.is_some()
+                    || history.approval_id.is_some()
+                    || history.approval_action.is_some()
+                    || history.approval_subject_digest.is_some()
                     || history.decision.is_none()
                     || history.actor.is_none()
                     || history.review_digest.is_some()
@@ -2138,6 +3311,9 @@ fn validate_ledger_links(
                     || latest.keep != item.keep
                     || latest.effective_at != item.effective_at
                     || latest.actor != item.human_decided_by
+                    || latest.approval_id != item.human_approval_id
+                    || latest.approval_action != item.human_approval_action
+                    || latest.approval_subject_digest != item.human_approval_subject_digest
                     || latest.reason != item.human_reason
                     || Some(latest.occurred_at.as_str()) != item.human_decided_at.as_deref()
                 {
@@ -2169,9 +3345,17 @@ fn validate_ledger_links(
                     || history.keep != item.keep
                     || history.effective_at != item.effective_at
                     || history.actor != batch.final_approved_by
+                    || history.approval_id != batch.final_approval_id
+                    || history.approval_action.as_deref()
+                        != batch.final_approval_id.as_ref().map(|_| "apply")
+                    || history.approval_subject_digest != batch.final_approval_subject_digest
                     || history.reason != item.human_reason
                     || history.review_digest.as_deref() != Some(digest)
                     || Some(history.occurred_at.as_str()) != batch.applied_at.as_deref()
+                    || (batch.ledger_version == LEGACY_LEDGER_VERSION
+                        && history.ledger_version != LEGACY_LEDGER_VERSION)
+                    || (batch.ledger_version == CURRENT_LEDGER_VERSION
+                        && history.ledger_version != CURRENT_LEDGER_VERSION)
                 {
                     return Err(eyre!(
                         "applied conflict batch item {conflict_id} has inconsistent applied history"
@@ -2198,7 +3382,250 @@ fn validate_ledger_links(
             ));
         }
     }
+    validate_approval_reuse(histories)?;
+    validate_review_approval_subjects(batches, items, histories)?;
     Ok(())
+}
+
+fn validate_approval_reuse(histories: &[StructuredHistory]) -> Result<()> {
+    let mut uses = BTreeMap::<
+        String,
+        (
+            LedgerApprovalPurpose,
+            String,
+            String,
+            String,
+            String,
+            BTreeSet<String>,
+        ),
+    >::new();
+    for history in histories {
+        let Some(approval_id) = history.approval_id.as_ref() else {
+            continue;
+        };
+        let purpose = match history.event.as_str() {
+            "human-decided" => LedgerApprovalPurpose::HumanDecision,
+            "applied" => LedgerApprovalPurpose::BatchApply,
+            _ => {
+                return Err(eyre!(
+                    "approval id {approval_id} is attached to an unsupported history event"
+                ));
+            }
+        };
+        let action = history
+            .approval_action
+            .as_ref()
+            .ok_or_else(|| eyre!("anchored history is missing its approval action"))?;
+        let subject_digest = history
+            .approval_subject_digest
+            .as_ref()
+            .ok_or_else(|| eyre!("anchored history is missing its approval subject digest"))?;
+        let entry = uses.entry(approval_id.clone()).or_insert_with(|| {
+            (
+                purpose,
+                history.batch_id.clone(),
+                history.occurred_at.clone(),
+                action.clone(),
+                subject_digest.clone(),
+                BTreeSet::new(),
+            )
+        });
+        if entry.0 != purpose
+            || entry.1 != history.batch_id
+            || entry.2 != history.occurred_at
+            || entry.3 != *action
+            || entry.4 != *subject_digest
+        {
+            return Err(eyre!(
+                "approval id {approval_id} is reused across distinct conflict ledger operations"
+            ));
+        }
+        if !entry.5.insert(history.conflict_id.clone()) {
+            return Err(eyre!(
+                "approval id {approval_id} is reused for multiple revisions of conflict {}",
+                history.conflict_id
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_review_approval_subjects(
+    batches: &BTreeMap<String, ConflictBatch>,
+    items: &BTreeMap<(String, String), ConflictBatchItem>,
+    histories: &[StructuredHistory],
+) -> Result<()> {
+    let mut groups = BTreeMap::<String, Vec<&StructuredHistory>>::new();
+    for history in histories
+        .iter()
+        .filter(|history| history.event == "human-decided")
+    {
+        if let Some(approval_id) = history.approval_id.as_ref() {
+            groups.entry(approval_id.clone()).or_default().push(history);
+        }
+    }
+
+    for (approval_id, group) in groups {
+        let first = group
+            .first()
+            .copied()
+            .ok_or_else(|| eyre!("approval {approval_id} has no human decisions"))?;
+        let action = first
+            .approval_action
+            .as_deref()
+            .ok_or_else(|| eyre!("approval {approval_id} is missing its action"))?;
+        let claimed_actor = first
+            .actor
+            .as_deref()
+            .ok_or_else(|| eyre!("approval {approval_id} is missing its claimed actor"))?;
+        let occurred_at = first.occurred_at.as_str();
+        let encoded_digest = first
+            .approval_subject_digest
+            .as_deref()
+            .ok_or_else(|| eyre!("approval {approval_id} is missing its subject digest"))?;
+        let expected_digest = parse_sha256_digest(encoded_digest, "human approval subject digest")?;
+        if group.iter().any(|history| {
+            history.batch_id != first.batch_id
+                || history.approval_action.as_deref() != Some(action)
+                || history.actor.as_deref() != Some(claimed_actor)
+                || history.occurred_at != occurred_at
+                || history.approval_subject_digest.as_deref() != Some(encoded_digest)
+        }) {
+            return Err(eyre!(
+                "approval id {approval_id} is reused across distinct human-decision subjects"
+            ));
+        }
+        let batch = batches.get(&first.batch_id).ok_or_else(|| {
+            eyre!(
+                "approval {approval_id} references missing batch {}",
+                first.batch_id
+            )
+        })?;
+        let mut subject_items = Vec::with_capacity(group.len());
+        for history in group {
+            let item = items
+                .get(&(history.batch_id.clone(), history.conflict_id.clone()))
+                .ok_or_else(|| {
+                    eyre!(
+                        "approval {approval_id} references missing conflict item {}",
+                        history.conflict_id
+                    )
+                })?;
+            subject_items.push(review_subject_item_from_history(item, history, histories)?);
+        }
+        let actual_digest =
+            review_subject_digest_from_items(&batch.id, action, claimed_actor, subject_items)?;
+        if actual_digest != expected_digest {
+            return Err(eyre!(
+                "approval {approval_id} subject digest does not match its exact human-decision history set"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn review_subject_item_from_history(
+    item: &ConflictBatchItem,
+    history: &StructuredHistory,
+    histories: &[StructuredHistory],
+) -> Result<ReviewApprovalSubjectItem> {
+    if history.event != "human-decided" {
+        return Err(eyre!("approval subject history must be human-decided"));
+    }
+    let result_human_revision = history
+        .human_revision
+        .ok_or_else(|| eyre!("anchored human history is missing its revision"))?;
+    let current_human_revision = result_human_revision
+        .checked_sub(1)
+        .ok_or_else(|| eyre!("anchored human history has revision zero"))?;
+    let recommendation_revision = history.recommendation_revision.unwrap_or(0);
+
+    let recommendation = if recommendation_revision == 0 {
+        None
+    } else {
+        Some(
+            histories
+                .iter()
+                .find(|candidate| {
+                    candidate.event == "recommended"
+                        && candidate.batch_id == history.batch_id
+                        && candidate.conflict_id == history.conflict_id
+                        && candidate.recommendation_revision == Some(recommendation_revision)
+                })
+                .ok_or_else(|| {
+                    eyre!(
+                        "anchored human history for {} is missing recommendation revision {recommendation_revision}",
+                        history.conflict_id
+                    )
+                })?,
+        )
+    };
+    let previous_human = if current_human_revision == 0 {
+        None
+    } else {
+        Some(
+            histories
+                .iter()
+                .find(|candidate| {
+                    candidate.event == "human-decided"
+                        && candidate.batch_id == history.batch_id
+                        && candidate.conflict_id == history.conflict_id
+                        && candidate.human_revision == Some(current_human_revision)
+                })
+                .ok_or_else(|| {
+                    eyre!(
+                        "anchored human history for {} is missing prior human revision {current_human_revision}",
+                        history.conflict_id
+                    )
+                })?,
+        )
+    };
+
+    let decision = history
+        .decision
+        .ok_or_else(|| eyre!("anchored human history is missing its decision"))?;
+    validate_optional_reason(history.reason.as_deref(), "human reason")?;
+    let (keep, effective_at) = validate_choice(
+        item,
+        decision,
+        history.keep.as_deref(),
+        history.effective_at.as_deref().map(parse_i64).transpose()?,
+    )?;
+
+    Ok(ReviewApprovalSubjectItem {
+        conflict_id: history.conflict_id.clone(),
+        evidence_hash: history.evidence_hash.clone(),
+        kind: item.kind,
+        risk: history.risk,
+        recommended_risk: history.recommended_risk,
+        memory_ids: history.memory_ids.clone(),
+        body_refs: history.body_refs.clone(),
+        provenance_refs: history.provenance_refs.clone(),
+        fact_refs: history.fact_refs.clone(),
+        recommended_decision: recommendation.and_then(|entry| entry.decision),
+        recommended_keep: recommendation.and_then(|entry| entry.keep.clone()),
+        recommended_at: recommendation.and_then(|entry| entry.effective_at.clone()),
+        recommendation_reason: recommendation.and_then(|entry| entry.reason.clone()),
+        recommended_by: recommendation.and_then(|entry| entry.actor.clone()),
+        recommendation_at: recommendation.map(|entry| entry.occurred_at.clone()),
+        recommendation_revision,
+        current_decision: previous_human.and_then(|entry| entry.decision),
+        current_keep: previous_human.and_then(|entry| entry.keep.clone()),
+        current_effective_at: previous_human.and_then(|entry| entry.effective_at.clone()),
+        current_human_reason: previous_human.and_then(|entry| entry.reason.clone()),
+        current_claimed_actor: previous_human.and_then(|entry| entry.actor.clone()),
+        current_human_decided_at: previous_human.map(|entry| entry.occurred_at.clone()),
+        current_human_approval_id: previous_human.and_then(|entry| entry.approval_id.clone()),
+        current_human_approval_action: previous_human
+            .and_then(|entry| entry.approval_action.clone()),
+        current_human_approval_subject_digest: previous_human
+            .and_then(|entry| entry.approval_subject_digest.clone()),
+        current_human_revision,
+        decision,
+        keep,
+        effective_at: effective_at.map(|value| value.to_string()),
+        human_reason: history.reason.clone(),
+    })
 }
 
 fn validate_revision_sequence(
@@ -2318,9 +3745,22 @@ fn merge_body_reference_map(
 }
 
 fn validate_history_append_only(workspace: &Workspace) -> Result<()> {
-    let revisions = git_command::in_repository(workspace.root())
-        .args(["rev-list", "--all"])
-        .output()?;
+    validate_history_append_only_at(workspace, workspace.root(), None)
+}
+
+fn validate_history_append_only_at(
+    content_workspace: &Workspace,
+    git_root: &Path,
+    head: Option<&str>,
+) -> Result<()> {
+    let mut command = git_command::in_repository(git_root);
+    command.arg("rev-list");
+    if let Some(head) = head {
+        command.arg(head);
+    } else {
+        command.arg("--all");
+    }
+    let revisions = command.output()?;
     if !revisions.status.success() {
         return Err(eyre!(
             "failed to enumerate Git history for conflict ledger validation"
@@ -2330,7 +3770,7 @@ fn validate_history_append_only(workspace: &Workspace) -> Result<()> {
         String::from_utf8(revisions.stdout).wrap_err("Git revision output is not valid UTF-8")?;
     let mut historical = BTreeMap::<String, Vec<u8>>::new();
     for revision in revisions.lines().filter(|revision| !revision.is_empty()) {
-        let listed = git_command::in_repository(workspace.root())
+        let listed = git_command::in_repository(git_root)
             .args([
                 "ls-tree",
                 "-r",
@@ -2364,7 +3804,7 @@ fn validate_history_append_only(workspace: &Workspace) -> Result<()> {
                     "tracked conflict history path {relative:?} is invalid"
                 ));
             }
-            let shown = git_command::in_repository(workspace.root())
+            let shown = git_command::in_repository(git_root)
                 .args(["show", &format!("{revision}:{relative}")])
                 .output()?;
             if !shown.status.success() {
@@ -2383,10 +3823,20 @@ fn validate_history_append_only(workspace: &Workspace) -> Result<()> {
     }
 
     for (relative, historical_bytes) in historical {
-        let path = workspace.root().join(&relative);
-        let working = fs::read(&path).wrap_err_with(|| {
-            format!("tracked conflict history {relative} cannot be removed or replaced")
-        })?;
+        let path = content_workspace.root().join(&relative);
+        let working = match transaction::transaction_path_entry(&path)? {
+            transaction::TransactionPathEntry::Live => fs::read(&path).wrap_err_with(|| {
+                format!("tracked conflict history {relative} cannot be removed or replaced")
+            })?,
+            transaction::TransactionPathEntry::Regular { bytes, .. } => bytes,
+            transaction::TransactionPathEntry::Absent
+            | transaction::TransactionPathEntry::Symlink { .. }
+            | transaction::TransactionPathEntry::Directory => {
+                return Err(eyre!(
+                    "tracked conflict history {relative} cannot be removed or replaced"
+                ));
+            }
+        };
         if working != historical_bytes {
             return Err(eyre!(
                 "tracked conflict history {relative} is append-only and cannot be modified"
@@ -2433,6 +3883,14 @@ fn validate_frozen_references(
 }
 
 fn collect_markdown_files(dir: &Path, paths: &mut Vec<PathBuf>) -> Result<()> {
+    if let Some(logical) = transaction::transaction_paths_under(dir, true)? {
+        paths.extend(
+            logical
+                .into_iter()
+                .filter(|path| path.extension().is_some_and(|extension| extension == "md")),
+        );
+        return Ok(());
+    }
     ensure_existing_regular_dir(dir, "conflict ledger")?;
     for entry in fs::read_dir(dir)? {
         let path = entry?.path();
@@ -2461,6 +3919,7 @@ impl HistoryEvent {
         reason: Option<&str>,
     ) -> Self {
         Self {
+            ledger_version: item.ledger_version,
             event: event.to_string(),
             batch_id: item.batch_id.clone(),
             conflict_id: item.conflict_id.clone(),
@@ -2481,6 +3940,15 @@ impl HistoryEvent {
                 .clone()
                 .or_else(|| item.recommended_at.clone()),
             actor: actor.map(str::to_string),
+            approval_id: (event == "human-decided")
+                .then(|| item.human_approval_id.clone())
+                .flatten(),
+            approval_action: (event == "human-decided")
+                .then(|| item.human_approval_action.clone())
+                .flatten(),
+            approval_subject_digest: (event == "human-decided")
+                .then(|| item.human_approval_subject_digest.clone())
+                .flatten(),
             reason: reason.map(str::to_string),
             occurred_at: semantic::now_unix_seconds().to_string(),
             review_digest: None,
@@ -2502,14 +3970,16 @@ fn write_history_event(workspace: &Workspace, event: &HistoryEvent) -> Result<bo
 }
 
 fn render_batch(batch: &ConflictBatch) -> String {
-    format!(
-        "{}\n# Conflict Batch {}\n",
-        frontmatter::render_frontmatter(&[
+    let fields = match batch.ledger_version {
+        LEGACY_LEDGER_VERSION => vec![
             (
                 "record_type",
-                FieldValue::Scalar("conflict-batch".to_string())
+                FieldValue::Scalar("conflict-batch".to_string()),
             ),
-            ("version", FieldValue::Scalar(LEDGER_VERSION.to_string())),
+            (
+                "version",
+                FieldValue::Scalar(LEGACY_LEDGER_VERSION.to_string()),
+            ),
             ("batch_id", FieldValue::Scalar(batch.id.clone())),
             ("state", FieldValue::Scalar(batch.state.label().to_string())),
             ("created_at", FieldValue::Scalar(batch.created_at.clone())),
@@ -2517,33 +3987,69 @@ fn render_batch(batch: &ConflictBatch) -> String {
             ("approved_digest", optional_scalar(&batch.approved_digest)),
             (
                 "final_approved_by",
-                optional_scalar(&batch.final_approved_by)
+                optional_scalar(&batch.final_approved_by),
             ),
             ("applied_at", optional_scalar(&batch.applied_at)),
-        ])
-        .trim_end(),
+        ],
+        CURRENT_LEDGER_VERSION => vec![
+            (
+                "record_type",
+                FieldValue::Scalar("conflict-batch".to_string()),
+            ),
+            (
+                "version",
+                FieldValue::Scalar(CURRENT_LEDGER_VERSION.to_string()),
+            ),
+            ("batch_id", FieldValue::Scalar(batch.id.clone())),
+            ("state", FieldValue::Scalar(batch.state.label().to_string())),
+            ("created_at", FieldValue::Scalar(batch.created_at.clone())),
+            ("conflict_ids", FieldValue::List(batch.conflict_ids.clone())),
+            ("approved_digest", optional_scalar(&batch.approved_digest)),
+            (
+                "final_approved_by",
+                optional_scalar(&batch.final_approved_by),
+            ),
+            (
+                "final_approval_id",
+                optional_scalar(&batch.final_approval_id),
+            ),
+            (
+                "final_approval_subject_digest",
+                optional_scalar(&batch.final_approval_subject_digest),
+            ),
+            ("applied_at", optional_scalar(&batch.applied_at)),
+        ],
+        version => panic!("unsupported conflict batch ledger version {version}"),
+    };
+    format!(
+        "{}\n# Conflict Batch {}\n",
+        frontmatter::render_frontmatter(&fields).trim_end(),
         batch.id
     )
 }
 
 fn parse_batch(path: &Path, raw: &str) -> Result<ConflictBatch> {
     let (fields, _) = frontmatter::split_document(raw)?;
-    validate_fields(
-        &fields,
-        &[
-            "record_type",
-            "version",
-            "batch_id",
-            "state",
-            "created_at",
-            "conflict_ids",
-            "approved_digest",
-            "final_approved_by",
-            "applied_at",
-        ],
-    )?;
+    let ledger_version = parse_ledger_version(&fields)?;
+    let mut allowed = vec![
+        "record_type",
+        "version",
+        "batch_id",
+        "state",
+        "created_at",
+        "conflict_ids",
+        "approved_digest",
+        "final_approved_by",
+        "applied_at",
+    ];
+    if ledger_version == CURRENT_LEDGER_VERSION {
+        allowed.push("final_approval_id");
+        allowed.push("final_approval_subject_digest");
+        require_field(&fields, "final_approval_id")?;
+        require_field(&fields, "final_approval_subject_digest")?;
+    }
+    validate_fields(&fields, &allowed)?;
     require_value(&fields, "record_type", "conflict-batch")?;
-    require_value(&fields, "version", LEDGER_VERSION)?;
     let id = required_scalar(&fields, "batch_id")?;
     validate_id(&id, "batch")?;
     let file_batch = path
@@ -2568,13 +4074,37 @@ fn parse_batch(path: &Path, raw: &str) -> Result<ConflictBatch> {
         validate_id(digest, "review")?;
     }
     let final_approved_by = frontmatter::get_optional_scalar(&fields, "final_approved_by")?;
+    let final_approval_id = if ledger_version == CURRENT_LEDGER_VERSION {
+        frontmatter::get_optional_scalar(&fields, "final_approval_id")?
+    } else {
+        None
+    };
+    if let Some(approval_id) = final_approval_id.as_deref() {
+        validate_approval_id(approval_id)?;
+    }
+    let final_approval_subject_digest = if ledger_version == CURRENT_LEDGER_VERSION {
+        frontmatter::get_optional_scalar(&fields, "final_approval_subject_digest")?
+    } else {
+        None
+    };
+    if let Some(digest) = final_approval_subject_digest.as_deref() {
+        parse_sha256_digest(digest, "final approval subject digest")?;
+    }
     let applied_at = frontmatter::get_optional_scalar(&fields, "applied_at")?;
     match state {
         BatchState::Draft
-            if approved_digest.is_none() && final_approved_by.is_none() && applied_at.is_none() => {
-        }
+            if approved_digest.is_none()
+                && final_approved_by.is_none()
+                && final_approval_id.is_none()
+                && final_approval_subject_digest.is_none()
+                && applied_at.is_none() => {}
         BatchState::Applied
-            if approved_digest.is_some() && final_approved_by.is_some() && applied_at.is_some() =>
+            if approved_digest.is_some()
+                && final_approved_by.is_some()
+                && (ledger_version == LEGACY_LEDGER_VERSION || final_approval_id.is_some())
+                && (ledger_version == LEGACY_LEDGER_VERSION
+                    || final_approval_subject_digest.is_some())
+                && applied_at.is_some() =>
         {
             validate_actor(final_approved_by.as_deref().unwrap(), "final_approved_by")?;
             parse_i64(applied_at.as_deref().unwrap())?;
@@ -2582,125 +4112,164 @@ fn parse_batch(path: &Path, raw: &str) -> Result<ConflictBatch> {
         _ => return Err(eyre!("conflict batch state metadata is incomplete")),
     }
     Ok(ConflictBatch {
+        ledger_version,
         id,
         state,
         created_at,
         conflict_ids,
         approved_digest,
         final_approved_by,
+        final_approval_id,
+        final_approval_subject_digest,
         applied_at,
     })
 }
 
 fn render_item(item: &ConflictBatchItem) -> String {
+    let mut fields = vec![
+        (
+            "record_type",
+            FieldValue::Scalar("conflict-batch-item".to_string()),
+        ),
+        (
+            "version",
+            FieldValue::Scalar(item.ledger_version.to_string()),
+        ),
+        ("batch_id", FieldValue::Scalar(item.batch_id.clone())),
+        ("conflict_id", FieldValue::Scalar(item.conflict_id.clone())),
+        (
+            "evidence_hash",
+            FieldValue::Scalar(item.evidence_hash.clone()),
+        ),
+        ("kind", FieldValue::Scalar(item.kind.to_string())),
+        ("risk", FieldValue::Scalar(item.risk.label().to_string())),
+        (
+            "recommended_risk",
+            item.recommended_risk
+                .map(|value| FieldValue::Scalar(value.label().to_string()))
+                .unwrap_or(FieldValue::Null),
+        ),
+        ("memory_ids", FieldValue::List(item.memory_ids.clone())),
+        ("fact_ids", FieldValue::List(item.fact_ids.clone())),
+        ("body_refs", FieldValue::List(item.body_refs.clone())),
+        (
+            "provenance_refs",
+            FieldValue::List(item.provenance_refs.clone()),
+        ),
+        ("fact_refs", FieldValue::List(item.fact_refs.clone())),
+        (
+            "recommended_decision",
+            item.recommended_decision
+                .map(|value| FieldValue::Scalar(value.to_string()))
+                .unwrap_or(FieldValue::Null),
+        ),
+        ("recommended_keep", optional_scalar(&item.recommended_keep)),
+        ("recommended_at", optional_scalar(&item.recommended_at)),
+        (
+            "recommendation_reason",
+            optional_scalar(&item.recommendation_reason),
+        ),
+        ("recommended_by", optional_scalar(&item.recommended_by)),
+        (
+            "recommendation_at",
+            optional_scalar(&item.recommendation_at),
+        ),
+        (
+            "recommendation_revision",
+            FieldValue::Scalar(item.recommendation_revision.to_string()),
+        ),
+        (
+            "decision",
+            item.decision
+                .map(|value| FieldValue::Scalar(value.to_string()))
+                .unwrap_or(FieldValue::Null),
+        ),
+        ("keep", optional_scalar(&item.keep)),
+        ("effective_at", optional_scalar(&item.effective_at)),
+        ("human_reason", optional_scalar(&item.human_reason)),
+        ("human_decided_by", optional_scalar(&item.human_decided_by)),
+        ("human_decided_at", optional_scalar(&item.human_decided_at)),
+        (
+            "human_revision",
+            FieldValue::Scalar(item.human_revision.to_string()),
+        ),
+    ];
+    match item.ledger_version {
+        LEGACY_LEDGER_VERSION => {}
+        CURRENT_LEDGER_VERSION => {
+            let index = fields
+                .iter()
+                .position(|(key, _)| *key == "human_decided_at")
+                .expect("human_decided_at is a fixed item field");
+            fields.splice(
+                index..index,
+                [
+                    (
+                        "human_approval_id",
+                        optional_scalar(&item.human_approval_id),
+                    ),
+                    (
+                        "human_approval_action",
+                        optional_scalar(&item.human_approval_action),
+                    ),
+                    (
+                        "human_approval_subject_digest",
+                        optional_scalar(&item.human_approval_subject_digest),
+                    ),
+                ],
+            );
+        }
+        version => panic!("unsupported conflict batch item ledger version {version}"),
+    }
     format!(
         "{}\n# Conflict Batch Item {}\n",
-        frontmatter::render_frontmatter(&[
-            (
-                "record_type",
-                FieldValue::Scalar("conflict-batch-item".to_string())
-            ),
-            ("version", FieldValue::Scalar(LEDGER_VERSION.to_string())),
-            ("batch_id", FieldValue::Scalar(item.batch_id.clone())),
-            ("conflict_id", FieldValue::Scalar(item.conflict_id.clone())),
-            (
-                "evidence_hash",
-                FieldValue::Scalar(item.evidence_hash.clone())
-            ),
-            ("kind", FieldValue::Scalar(item.kind.to_string())),
-            ("risk", FieldValue::Scalar(item.risk.label().to_string())),
-            (
-                "recommended_risk",
-                item.recommended_risk
-                    .map(|value| FieldValue::Scalar(value.label().to_string()))
-                    .unwrap_or(FieldValue::Null),
-            ),
-            ("memory_ids", FieldValue::List(item.memory_ids.clone())),
-            ("fact_ids", FieldValue::List(item.fact_ids.clone())),
-            ("body_refs", FieldValue::List(item.body_refs.clone())),
-            (
-                "provenance_refs",
-                FieldValue::List(item.provenance_refs.clone())
-            ),
-            ("fact_refs", FieldValue::List(item.fact_refs.clone())),
-            (
-                "recommended_decision",
-                item.recommended_decision
-                    .map(|value| FieldValue::Scalar(value.to_string()))
-                    .unwrap_or(FieldValue::Null),
-            ),
-            ("recommended_keep", optional_scalar(&item.recommended_keep)),
-            ("recommended_at", optional_scalar(&item.recommended_at)),
-            (
-                "recommendation_reason",
-                optional_scalar(&item.recommendation_reason),
-            ),
-            ("recommended_by", optional_scalar(&item.recommended_by)),
-            (
-                "recommendation_at",
-                optional_scalar(&item.recommendation_at)
-            ),
-            (
-                "recommendation_revision",
-                FieldValue::Scalar(item.recommendation_revision.to_string()),
-            ),
-            (
-                "decision",
-                item.decision
-                    .map(|value| FieldValue::Scalar(value.to_string()))
-                    .unwrap_or(FieldValue::Null),
-            ),
-            ("keep", optional_scalar(&item.keep)),
-            ("effective_at", optional_scalar(&item.effective_at)),
-            ("human_reason", optional_scalar(&item.human_reason)),
-            ("human_decided_by", optional_scalar(&item.human_decided_by)),
-            ("human_decided_at", optional_scalar(&item.human_decided_at)),
-            (
-                "human_revision",
-                FieldValue::Scalar(item.human_revision.to_string()),
-            ),
-        ])
-        .trim_end(),
+        frontmatter::render_frontmatter(&fields).trim_end(),
         item.conflict_id
     )
 }
 
 fn parse_item(path: &Path, raw: &str) -> Result<ConflictBatchItem> {
     let (fields, _) = frontmatter::split_document(raw)?;
-    validate_fields(
-        &fields,
-        &[
-            "record_type",
-            "version",
-            "batch_id",
-            "conflict_id",
-            "evidence_hash",
-            "kind",
-            "risk",
-            "recommended_risk",
-            "memory_ids",
-            "fact_ids",
-            "body_refs",
-            "provenance_refs",
-            "fact_refs",
-            "recommended_decision",
-            "recommended_keep",
-            "recommended_at",
-            "recommendation_reason",
-            "recommended_by",
-            "recommendation_at",
-            "recommendation_revision",
-            "decision",
-            "keep",
-            "effective_at",
-            "human_reason",
-            "human_decided_by",
-            "human_decided_at",
-            "human_revision",
-        ],
-    )?;
+    let ledger_version = parse_ledger_version(&fields)?;
+    let mut allowed = vec![
+        "record_type",
+        "version",
+        "batch_id",
+        "conflict_id",
+        "evidence_hash",
+        "kind",
+        "risk",
+        "recommended_risk",
+        "memory_ids",
+        "fact_ids",
+        "body_refs",
+        "provenance_refs",
+        "fact_refs",
+        "recommended_decision",
+        "recommended_keep",
+        "recommended_at",
+        "recommendation_reason",
+        "recommended_by",
+        "recommendation_at",
+        "recommendation_revision",
+        "decision",
+        "keep",
+        "effective_at",
+        "human_reason",
+        "human_decided_by",
+        "human_decided_at",
+        "human_revision",
+    ];
+    if ledger_version == CURRENT_LEDGER_VERSION {
+        allowed.push("human_approval_id");
+        allowed.push("human_approval_action");
+        allowed.push("human_approval_subject_digest");
+        require_field(&fields, "human_approval_id")?;
+        require_field(&fields, "human_approval_action")?;
+        require_field(&fields, "human_approval_subject_digest")?;
+    }
+    validate_fields(&fields, &allowed)?;
     require_value(&fields, "record_type", "conflict-batch-item")?;
-    require_value(&fields, "version", LEDGER_VERSION)?;
     let batch_id = required_scalar(&fields, "batch_id")?;
     validate_id(&batch_id, "batch")?;
     let conflict_id = required_scalar(&fields, "conflict_id")?;
@@ -2789,6 +4358,40 @@ fn parse_item(path: &Path, raw: &str) -> Result<ConflictBatchItem> {
     let effective_at = frontmatter::get_optional_scalar(&fields, "effective_at")?;
     let human_reason = frontmatter::get_optional_scalar(&fields, "human_reason")?;
     let human_decided_by = frontmatter::get_optional_scalar(&fields, "human_decided_by")?;
+    let human_approval_id = if ledger_version == CURRENT_LEDGER_VERSION {
+        frontmatter::get_optional_scalar(&fields, "human_approval_id")?
+    } else {
+        None
+    };
+    if let Some(approval_id) = human_approval_id.as_deref() {
+        validate_approval_id(approval_id)?;
+    }
+    let human_approval_action = if ledger_version == CURRENT_LEDGER_VERSION {
+        frontmatter::get_optional_scalar(&fields, "human_approval_action")?
+    } else {
+        None
+    };
+    let human_approval_subject_digest = if ledger_version == CURRENT_LEDGER_VERSION {
+        frontmatter::get_optional_scalar(&fields, "human_approval_subject_digest")?
+    } else {
+        None
+    };
+    match (
+        human_approval_id.as_deref(),
+        human_approval_action.as_deref(),
+        human_approval_subject_digest.as_deref(),
+    ) {
+        (None, None, None) => {}
+        (Some(_), Some(action), Some(digest)) => {
+            validate_review_approval_action(action)?;
+            parse_sha256_digest(digest, "human approval subject digest")?;
+        }
+        _ => {
+            return Err(eyre!(
+                "human approval id, action, and subject digest must be all present or all null"
+            ));
+        }
+    }
     let human_decided_at = frontmatter::get_optional_scalar(&fields, "human_decided_at")?;
     let human_revision = required_revision(&fields, "human_revision")?;
     validate_optional_review_group(
@@ -2797,6 +4400,9 @@ fn parse_item(path: &Path, raw: &str) -> Result<ConflictBatchItem> {
         human_decided_at.as_deref(),
         "human decision",
     )?;
+    if human_approval_id.is_some() && decision.is_none() {
+        return Err(eyre!("human_approval_id requires a human decision"));
+    }
     if decision.is_some() != (human_revision > 0) {
         return Err(eyre!(
             "human decision and human_revision must be present together"
@@ -2805,6 +4411,7 @@ fn parse_item(path: &Path, raw: &str) -> Result<ConflictBatchItem> {
     validate_optional_reason(recommendation_reason.as_deref(), "recommendation reason")?;
     validate_optional_reason(human_reason.as_deref(), "human reason")?;
     let item = ConflictBatchItem {
+        ledger_version,
         batch_id,
         conflict_id,
         evidence_hash,
@@ -2828,6 +4435,9 @@ fn parse_item(path: &Path, raw: &str) -> Result<ConflictBatchItem> {
         effective_at,
         human_reason,
         human_decided_by,
+        human_approval_id,
+        human_approval_action,
+        human_approval_subject_digest,
         human_decided_at,
         human_revision,
     };
@@ -2861,50 +4471,96 @@ fn parse_item(path: &Path, raw: &str) -> Result<ConflictBatchItem> {
 }
 
 fn render_history_event(event: &HistoryEvent) -> String {
+    let mut fields = vec![
+        (
+            "record_type",
+            FieldValue::Scalar("conflict-history".to_string()),
+        ),
+        (
+            "version",
+            FieldValue::Scalar(event.ledger_version.to_string()),
+        ),
+        ("event", FieldValue::Scalar(event.event.clone())),
+        ("batch_id", FieldValue::Scalar(event.batch_id.clone())),
+        ("conflict_id", FieldValue::Scalar(event.conflict_id.clone())),
+        (
+            "evidence_hash",
+            FieldValue::Scalar(event.evidence_hash.clone()),
+        ),
+        ("risk", FieldValue::Scalar(event.risk.label().to_string())),
+        (
+            "recommended_risk",
+            event
+                .recommended_risk
+                .map(|value| FieldValue::Scalar(value.label().to_string()))
+                .unwrap_or(FieldValue::Null),
+        ),
+        ("memory_ids", FieldValue::List(event.memory_ids.clone())),
+        ("body_refs", FieldValue::List(event.body_refs.clone())),
+        (
+            "provenance_refs",
+            FieldValue::List(event.provenance_refs.clone()),
+        ),
+        ("fact_refs", FieldValue::List(event.fact_refs.clone())),
+        ("decision", optional_scalar(&event.decision)),
+        ("keep", optional_scalar(&event.keep)),
+        ("effective_at", optional_scalar(&event.effective_at)),
+        ("actor", optional_scalar(&event.actor)),
+        ("reason", optional_scalar(&event.reason)),
+        ("occurred_at", FieldValue::Scalar(event.occurred_at.clone())),
+        ("review_digest", optional_scalar(&event.review_digest)),
+        (
+            "recommendation_revision",
+            optional_revision(event.recommendation_revision),
+        ),
+        ("human_revision", optional_revision(event.human_revision)),
+    ];
+    match event.ledger_version {
+        LEGACY_LEDGER_VERSION => {}
+        CURRENT_LEDGER_VERSION if matches!(event.event.as_str(), "human-decided" | "applied") => {
+            let index = fields
+                .iter()
+                .position(|(key, _)| *key == "reason")
+                .expect("reason is a fixed history field");
+            fields.splice(
+                index..index,
+                [
+                    (
+                        "approval_id",
+                        FieldValue::Scalar(
+                            event
+                                .approval_id
+                                .clone()
+                                .expect("v3 human history requires an approval id"),
+                        ),
+                    ),
+                    (
+                        "approval_action",
+                        FieldValue::Scalar(
+                            event
+                                .approval_action
+                                .clone()
+                                .expect("v3 human history requires an approval action"),
+                        ),
+                    ),
+                    (
+                        "approval_subject_digest",
+                        FieldValue::Scalar(
+                            event
+                                .approval_subject_digest
+                                .clone()
+                                .expect("v3 human history requires an approval subject digest"),
+                        ),
+                    ),
+                ],
+            );
+        }
+        CURRENT_LEDGER_VERSION => {}
+        version => panic!("unsupported conflict history ledger version {version}"),
+    }
     format!(
         "{}\n# Conflict History: {}\n",
-        frontmatter::render_frontmatter(&[
-            (
-                "record_type",
-                FieldValue::Scalar("conflict-history".to_string())
-            ),
-            ("version", FieldValue::Scalar(LEDGER_VERSION.to_string())),
-            ("event", FieldValue::Scalar(event.event.clone())),
-            ("batch_id", FieldValue::Scalar(event.batch_id.clone())),
-            ("conflict_id", FieldValue::Scalar(event.conflict_id.clone())),
-            (
-                "evidence_hash",
-                FieldValue::Scalar(event.evidence_hash.clone())
-            ),
-            ("risk", FieldValue::Scalar(event.risk.label().to_string())),
-            (
-                "recommended_risk",
-                event
-                    .recommended_risk
-                    .map(|value| FieldValue::Scalar(value.label().to_string()))
-                    .unwrap_or(FieldValue::Null),
-            ),
-            ("memory_ids", FieldValue::List(event.memory_ids.clone())),
-            ("body_refs", FieldValue::List(event.body_refs.clone())),
-            (
-                "provenance_refs",
-                FieldValue::List(event.provenance_refs.clone()),
-            ),
-            ("fact_refs", FieldValue::List(event.fact_refs.clone())),
-            ("decision", optional_scalar(&event.decision)),
-            ("keep", optional_scalar(&event.keep)),
-            ("effective_at", optional_scalar(&event.effective_at)),
-            ("actor", optional_scalar(&event.actor)),
-            ("reason", optional_scalar(&event.reason)),
-            ("occurred_at", FieldValue::Scalar(event.occurred_at.clone())),
-            ("review_digest", optional_scalar(&event.review_digest)),
-            (
-                "recommendation_revision",
-                optional_revision(event.recommendation_revision),
-            ),
-            ("human_revision", optional_revision(event.human_revision),),
-        ])
-        .trim_end(),
+        frontmatter::render_frontmatter(&fields).trim_end(),
         event.event
     )
 }
@@ -3005,6 +4661,44 @@ fn validate_actor(value: &str, label: &str) -> Result<()> {
     Ok(())
 }
 
+fn validate_review_approval_action(action: &str) -> Result<()> {
+    if matches!(action, "batch-review" | "accept" | "resolve") {
+        Ok(())
+    } else {
+        Err(eyre!(
+            "unsupported conflict review approval action {action:?}"
+        ))
+    }
+}
+
+fn hex_digest(digest: &[u8; 32]) -> String {
+    let mut encoded = String::with_capacity(64);
+    for byte in digest {
+        use std::fmt::Write as _;
+        write!(&mut encoded, "{byte:02x}").expect("writing to a String cannot fail");
+    }
+    encoded
+}
+
+fn parse_sha256_digest(value: &str, label: &str) -> Result<[u8; 32]> {
+    if value.len() != 64
+        || !value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
+    {
+        return Err(eyre!(
+            "{label} must be exactly 64 lowercase hexadecimal digits"
+        ));
+    }
+    let mut digest = [0u8; 32];
+    for (index, pair) in value.as_bytes().chunks_exact(2).enumerate() {
+        let pair = std::str::from_utf8(pair).expect("validated ASCII hex is UTF-8");
+        digest[index] = u8::from_str_radix(pair, 16)
+            .expect("validated lowercase hexadecimal pair parses as u8");
+    }
+    Ok(digest)
+}
+
 fn validate_optional_reason(value: Option<&str>, label: &str) -> Result<()> {
     if value.is_some_and(|value| value.trim().is_empty() || value.chars().any(char::is_control)) {
         return Err(eyre!("{label} must be a non-empty single line"));
@@ -3045,6 +4739,23 @@ fn validate_id(value: &str, prefix: &str) -> Result<()> {
     Ok(())
 }
 
+fn validate_approval_id(value: &str) -> Result<()> {
+    let valid = value
+        .strip_prefix("approval-sha256-")
+        .is_some_and(|digest| {
+            digest.len() == 64
+                && digest
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
+        });
+    if !valid {
+        return Err(eyre!(
+            "approval id must use approval-sha256- followed by 64 lowercase hexadecimal digits"
+        ));
+    }
+    Ok(())
+}
+
 fn validate_unique_ids(values: &[String], prefix: &str) -> Result<()> {
     validate_unique_strings(values, prefix)?;
     for value in values {
@@ -3067,6 +4778,25 @@ fn validate_fields(fields: &frontmatter::Frontmatter, allowed: &[&str]) -> Resul
         return Err(eyre!("unknown field {key:?}"));
     }
     Ok(())
+}
+
+fn parse_ledger_version(fields: &frontmatter::Frontmatter) -> Result<u32> {
+    let raw = required_scalar(fields, "version")?;
+    match raw.as_str() {
+        "2" => Ok(LEGACY_LEDGER_VERSION),
+        "3" => Ok(CURRENT_LEDGER_VERSION),
+        _ => Err(eyre!(
+            "unsupported conflict ledger version {raw:?}; supported versions are {LEGACY_LEDGER_VERSION} and {CURRENT_LEDGER_VERSION}"
+        )),
+    }
+}
+
+fn require_field(fields: &frontmatter::Frontmatter, key: &str) -> Result<()> {
+    if fields.contains_key(key) {
+        Ok(())
+    } else {
+        Err(eyre!("missing required field {key:?}"))
+    }
 }
 
 fn require_value(fields: &frontmatter::Frontmatter, key: &str, expected: &str) -> Result<()> {
@@ -3161,6 +4891,23 @@ fn ensure_existing_regular_dir(path: &Path, label: &str) -> Result<()> {
 }
 
 fn read_regular(path: &Path, label: &str) -> Result<String> {
+    match transaction::transaction_path_entry(path)? {
+        transaction::TransactionPathEntry::Live => {}
+        transaction::TransactionPathEntry::Regular { bytes, .. } => {
+            return String::from_utf8(bytes)
+                .wrap_err_with(|| format!("{label} {} is not valid UTF-8", path.display()));
+        }
+        transaction::TransactionPathEntry::Absent => {
+            return Err(eyre!("{label} path {} is absent", path.display()));
+        }
+        transaction::TransactionPathEntry::Symlink { .. }
+        | transaction::TransactionPathEntry::Directory => {
+            return Err(eyre!(
+                "{label} path {} must be a regular file",
+                path.display()
+            ));
+        }
+    }
     let before = fs::symlink_metadata(path)
         .wrap_err_with(|| format!("failed to inspect {label} {}", path.display()))?;
     if before.file_type().is_symlink() || !before.is_file() {
@@ -3193,18 +4940,28 @@ fn write_new_regular(path: &Path, raw: &str, label: &str) -> Result<()> {
     if let Some(parent) = path.parent() {
         ensure_existing_regular_dir(parent, label)?;
     }
-    let mut file = fs::OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .open(path)
-        .wrap_err_with(|| format!("failed to create {label} {}", path.display()))?;
-    use std::io::Write;
-    file.write_all(raw.as_bytes())?;
-    file.sync_all()?;
-    Ok(())
+    transaction::create_owned_regular(path, raw.as_bytes())
+        .wrap_err_with(|| format!("failed to create {label} {}", path.display()))
 }
 
 fn write_existing_regular(path: &Path, raw: &str, label: &str) -> Result<()> {
+    match transaction::transaction_path_entry(path)? {
+        transaction::TransactionPathEntry::Live => {}
+        transaction::TransactionPathEntry::Regular { .. } => {
+            return transaction::write_owned_regular(path, raw.as_bytes())
+                .wrap_err_with(|| format!("failed to write {label} {}", path.display()));
+        }
+        transaction::TransactionPathEntry::Absent => {
+            return Err(eyre!("{label} path {} is absent", path.display()));
+        }
+        transaction::TransactionPathEntry::Symlink { .. }
+        | transaction::TransactionPathEntry::Directory => {
+            return Err(eyre!(
+                "{label} path {} must be a regular file",
+                path.display()
+            ));
+        }
+    }
     let before = fs::symlink_metadata(path)
         .wrap_err_with(|| format!("failed to inspect {label} {}", path.display()))?;
     if before.file_type().is_symlink() || !before.is_file() {
@@ -3213,29 +4970,34 @@ fn write_existing_regular(path: &Path, raw: &str, label: &str) -> Result<()> {
             path.display()
         ));
     }
-    let mut file = fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(path)
-        .wrap_err_with(|| format!("failed to open {label} {}", path.display()))?;
-    let opened = file.metadata()?;
-    let after = fs::symlink_metadata(path)
-        .wrap_err_with(|| format!("failed to re-inspect {label} {}", path.display()))?;
-    if after.file_type().is_symlink() || !after.is_file() || !same_file_identity(&opened, &after) {
-        return Err(eyre!(
-            "{label} path {} changed while being opened",
-            path.display()
-        ));
-    }
-    use std::io::{Seek as _, Write as _};
-    file.set_len(0)?;
-    file.rewind()?;
-    file.write_all(raw.as_bytes())?;
-    file.sync_all()
+    transaction::write_owned_regular(path, raw.as_bytes())
         .wrap_err_with(|| format!("failed to write {label} {}", path.display()))
 }
 
 fn write_new_or_identical(path: &Path, raw: &str, label: &str) -> Result<bool> {
+    match transaction::transaction_path_entry(path)? {
+        transaction::TransactionPathEntry::Live => {}
+        transaction::TransactionPathEntry::Regular { bytes, .. } => {
+            let existing = String::from_utf8(bytes)
+                .wrap_err_with(|| format!("{label} {} is not valid UTF-8", path.display()))?;
+            return if existing == raw {
+                Ok(false)
+            } else {
+                Err(eyre!("append-only {label} collision at {}", path.display()))
+            };
+        }
+        transaction::TransactionPathEntry::Absent => {
+            write_new_regular(path, raw, label)?;
+            return Ok(true);
+        }
+        transaction::TransactionPathEntry::Symlink { .. }
+        | transaction::TransactionPathEntry::Directory => {
+            return Err(eyre!(
+                "{label} path {} must be a regular file",
+                path.display()
+            ));
+        }
+    }
     match fs::symlink_metadata(path) {
         Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_file() => Err(eyre!(
             "{label} path {} must be a regular file",
@@ -3261,6 +5023,676 @@ fn write_new_or_identical(path: &Path, raw: &str, label: &str) -> Result<bool> {
 mod tests {
     use super::*;
 
+    fn fixture_item(version: u32, suffix: char) -> ConflictBatchItem {
+        let approval = (version == CURRENT_LEDGER_VERSION)
+            .then(|| format!("approval-sha256-{}", suffix.to_string().repeat(64)));
+        ConflictBatchItem {
+            ledger_version: version,
+            batch_id: "batch-0000000000000000".to_string(),
+            conflict_id: "conflict-1111111111111111".to_string(),
+            evidence_hash: "evidence-2222222222222222".to_string(),
+            kind: ConflictKind::ExactActiveDuplicate,
+            risk: Risk::Normal,
+            recommended_risk: None,
+            memory_ids: vec!["memory-a".to_string(), "memory-b".to_string()],
+            fact_ids: Vec::new(),
+            body_refs: vec![
+                "memory-a=body-aaaaaaaaaaaaaaaa".to_string(),
+                "memory-b=body-bbbbbbbbbbbbbbbb".to_string(),
+            ],
+            provenance_refs: vec![
+                "memory-a=provenance-aaaaaaaaaaaaaaaa".to_string(),
+                "memory-b=provenance-bbbbbbbbbbbbbbbb".to_string(),
+            ],
+            fact_refs: Vec::new(),
+            recommended_decision: None,
+            recommended_keep: None,
+            recommended_at: None,
+            recommendation_reason: None,
+            recommended_by: None,
+            recommendation_at: None,
+            recommendation_revision: 0,
+            decision: Some(ConflictDecision::KeepBoth),
+            keep: None,
+            effective_at: None,
+            human_reason: Some("because".to_string()),
+            human_decided_by: Some("alice".to_string()),
+            human_approval_id: approval,
+            human_approval_action: (version == CURRENT_LEDGER_VERSION)
+                .then(|| "batch-review".to_string()),
+            human_approval_subject_digest: (version == CURRENT_LEDGER_VERSION)
+                .then(|| "1".repeat(64)),
+            human_decided_at: Some("10".to_string()),
+            human_revision: 1,
+        }
+    }
+
+    fn fixture_batch(version: u32) -> ConflictBatch {
+        ConflictBatch {
+            ledger_version: version,
+            id: "batch-0000000000000000".to_string(),
+            state: BatchState::Draft,
+            created_at: "1".to_string(),
+            conflict_ids: vec!["conflict-1111111111111111".to_string()],
+            approved_digest: None,
+            final_approved_by: None,
+            final_approval_id: None,
+            final_approval_subject_digest: None,
+            applied_at: None,
+        }
+    }
+
+    fn fixture_conflict(item: &ConflictBatchItem) -> Conflict {
+        Conflict {
+            id: item.conflict_id.clone(),
+            kind: item.kind,
+            status: ConflictStatus::Open,
+            evidence_hash: item.evidence_hash.clone(),
+            acceptance: None,
+            scope: crate::memory::MemoryScope::User,
+            subject_id: None,
+            subject: None,
+            relation: None,
+            members: item
+                .memory_ids
+                .iter()
+                .map(|memory_id| crate::conflict::ConflictMember {
+                    memory_id: memory_id.clone(),
+                    memory_path: format!("{memory_id}.md"),
+                    memory_title: memory_id.clone(),
+                    memory_type: crate::memory::MemoryType::Long,
+                    memory_kind: crate::memory::MemoryKind::Fact,
+                    tags: Vec::new(),
+                    body_hash: "body-0000000000000000".to_string(),
+                    source: None,
+                    source_id: None,
+                    excerpt: String::new(),
+                    fact: None,
+                })
+                .collect(),
+        }
+    }
+
+    fn fixture_history(
+        event: &str,
+        item: &ConflictBatchItem,
+        ledger_version: u32,
+    ) -> StructuredHistory {
+        let human = event == "human-decided";
+        StructuredHistory {
+            ledger_version,
+            event: event.to_string(),
+            batch_id: item.batch_id.clone(),
+            conflict_id: item.conflict_id.clone(),
+            evidence_hash: item.evidence_hash.clone(),
+            risk: item.risk,
+            recommended_risk: item.recommended_risk,
+            memory_ids: item.memory_ids.clone(),
+            body_refs: item.body_refs.clone(),
+            provenance_refs: item.provenance_refs.clone(),
+            fact_refs: item.fact_refs.clone(),
+            decision: human.then_some(ConflictDecision::KeepBoth),
+            keep: None,
+            effective_at: None,
+            actor: Some(if human { "alice" } else { "rem" }.to_string()),
+            approval_id: human.then(|| item.human_approval_id.clone()).flatten(),
+            approval_action: human.then(|| item.human_approval_action.clone()).flatten(),
+            approval_subject_digest: human
+                .then(|| item.human_approval_subject_digest.clone())
+                .flatten(),
+            reason: human.then(|| "because".to_string()),
+            occurred_at: if human { "10" } else { "1" }.to_string(),
+            review_digest: None,
+            recommendation_revision: None,
+            human_revision: human.then_some(1),
+        }
+    }
+
+    #[test]
+    fn v2_parse_and_digest_remain_byte_exact() {
+        let batch = fixture_batch(LEGACY_LEDGER_VERSION);
+        let raw = render_batch(&batch);
+        assert_eq!(
+            raw,
+            "---\nrecord_type: conflict-batch\nversion: 2\nbatch_id: batch-0000000000000000\nstate: draft\ncreated_at: 1\nconflict_ids: [conflict-1111111111111111]\napproved_digest: null\nfinal_approved_by: null\napplied_at: null\n---\n# Conflict Batch batch-0000000000000000\n"
+        );
+        let path = PathBuf::from("/tmp/batch-0000000000000000/batch.md");
+        assert_eq!(parse_batch(&path, &raw).unwrap(), batch);
+        assert!(parse_batch(&path, &raw.replace("version: 2", "version: 02")).is_err());
+
+        let item = fixture_item(LEGACY_LEDGER_VERSION, 'a');
+        let item_path = PathBuf::from("/tmp/conflict-1111111111111111.md");
+        assert_eq!(parse_item(&item_path, &render_item(&item)).unwrap(), item);
+        assert_eq!(
+            review_digest_items(&batch, &[&item]),
+            "review-sha256-616e76bf9f48abf0930502c76ff6c4abd7eea1edfec843fb6aede2691c290c14"
+        );
+    }
+
+    #[test]
+    fn v3_fields_are_strict_and_approval_changes_digest() {
+        let batch = fixture_batch(CURRENT_LEDGER_VERSION);
+        let item = fixture_item(CURRENT_LEDGER_VERSION, 'a');
+        let raw = render_item(&item);
+        assert!(raw.contains("human_approval_id: approval-sha256-"));
+        assert!(raw.contains("human_approval_action: batch-review"));
+        assert!(raw.contains("human_approval_subject_digest:"));
+        let missing = raw
+            .lines()
+            .filter(|line| !line.starts_with("human_approval_id:"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let path = PathBuf::from("/tmp/conflict-1111111111111111.md");
+        assert!(parse_item(&path, &missing).is_err());
+        let future = raw.replace("version: 3", "version: 4");
+        assert!(parse_item(&path, &future).is_err());
+
+        let baseline = review_digest_items(&batch, &[&item]);
+        let changed = fixture_item(CURRENT_LEDGER_VERSION, 'b');
+        assert_ne!(baseline, review_digest_items(&batch, &[&changed]));
+
+        let legacy = render_item(&fixture_item(LEGACY_LEDGER_VERSION, 'a')).replace(
+            "human_decided_at: 10",
+            "human_approval_id: null\nhuman_decided_at: 10",
+        );
+        assert!(parse_item(&path, &legacy).is_err());
+    }
+
+    #[test]
+    fn v3_item_and_history_and_apply_approval_ids_must_match() {
+        let mut batch = fixture_batch(CURRENT_LEDGER_VERSION);
+        let item = fixture_item(CURRENT_LEDGER_VERSION, 'a');
+        let created = fixture_history("created", &item, CURRENT_LEDGER_VERSION);
+        let mut human = fixture_history("human-decided", &item, CURRENT_LEDGER_VERSION);
+        human.approval_id = Some(format!("approval-sha256-{}", "b".repeat(64)));
+        let batches = BTreeMap::from([(batch.id.clone(), batch.clone())]);
+        let items = BTreeMap::from([(
+            (item.batch_id.clone(), item.conflict_id.clone()),
+            item.clone(),
+        )]);
+        let error = validate_ledger_links(&batches, &items, &[created.clone(), human]).unwrap_err();
+        assert!(error.to_string().contains("latest human-decision history"));
+
+        let human = fixture_history("human-decided", &item, CURRENT_LEDGER_VERSION);
+        let digest = review_digest_items(&batch, &[&item]);
+        batch.state = BatchState::Applied;
+        batch.approved_digest = Some(digest.clone());
+        batch.final_approved_by = Some("approver".to_string());
+        batch.final_approval_id = Some(format!("approval-sha256-{}", "c".repeat(64)));
+        batch.final_approval_subject_digest = Some(hex_digest(
+            &apply_subject_digest_from_parts(
+                &batch.id,
+                &digest,
+                "approver",
+                vec![(
+                    item.conflict_id.clone(),
+                    item.human_approval_id.clone().unwrap(),
+                )],
+            )
+            .unwrap(),
+        ));
+        batch.applied_at = Some("11".to_string());
+        let mut applied = fixture_history("applied", &item, CURRENT_LEDGER_VERSION);
+        applied.decision = item.decision;
+        applied.actor = batch.final_approved_by.clone();
+        applied.approval_id = Some(format!("approval-sha256-{}", "d".repeat(64)));
+        applied.approval_action = Some("apply".to_string());
+        applied.approval_subject_digest = batch.final_approval_subject_digest.clone();
+        applied.reason = item.human_reason.clone();
+        applied.occurred_at = batch.applied_at.clone().unwrap();
+        applied.review_digest = Some(digest);
+        applied.human_revision = Some(item.human_revision);
+        let batches = BTreeMap::from([(batch.id.clone(), batch)]);
+        let error =
+            validate_ledger_links(&batches, &items, &[created, human, applied]).unwrap_err();
+        assert!(error.to_string().contains("inconsistent applied history"));
+    }
+
+    #[test]
+    fn anchored_review_lazily_migrates_only_touched_v2_items_and_reattests_same_choice() {
+        let temporary = tempfile::tempdir().unwrap();
+        let workspace = Workspace::new(&crate::config::ProfileConfig {
+            name: "test".to_string(),
+            root: temporary.path().to_path_buf(),
+            storage: crate::config::StorageMode::Local,
+        });
+        workspace.ensure_layout().unwrap();
+
+        let mut first = fixture_item(LEGACY_LEDGER_VERSION, 'a');
+        let mut second = fixture_item(LEGACY_LEDGER_VERSION, 'b');
+        second.conflict_id = "conflict-3333333333333333".to_string();
+        second.evidence_hash = "evidence-4444444444444444".to_string();
+        second.memory_ids = vec!["memory-c".to_string(), "memory-d".to_string()];
+        second.body_refs = vec![
+            "memory-c=body-cccccccccccccccc".to_string(),
+            "memory-d=body-dddddddddddddddd".to_string(),
+        ];
+        second.provenance_refs = vec![
+            "memory-c=provenance-cccccccccccccccc".to_string(),
+            "memory-d=provenance-dddddddddddddddd".to_string(),
+        ];
+        let mut batch = fixture_batch(LEGACY_LEDGER_VERSION);
+        batch.conflict_ids = vec![first.conflict_id.clone(), second.conflict_id.clone()];
+        ensure_batch_layout(&workspace, &batch.id).unwrap();
+        write_new_regular(
+            &batch_manifest_path(&workspace, &batch.id).unwrap(),
+            &render_batch(&batch),
+            "test batch",
+        )
+        .unwrap();
+        for item in [&first, &second] {
+            write_new_regular(
+                &batch_item_path(&workspace, &batch.id, &item.conflict_id).unwrap(),
+                &render_item(item),
+                "test item",
+            )
+            .unwrap();
+            let mut unreviewed = item.clone();
+            unreviewed.decision = None;
+            unreviewed.human_reason = None;
+            unreviewed.human_decided_by = None;
+            unreviewed.human_decided_at = None;
+            unreviewed.human_revision = 0;
+            let mut created = HistoryEvent::from_item("created", &unreviewed, Some("rem"), None);
+            created.occurred_at = batch.created_at.clone();
+            write_history_event(&workspace, &created).unwrap();
+            let mut human = HistoryEvent::from_item(
+                "human-decided",
+                item,
+                item.human_decided_by.as_deref(),
+                item.human_reason.as_deref(),
+            );
+            human.occurred_at = item.human_decided_at.clone().unwrap();
+            write_history_event(&workspace, &human).unwrap();
+        }
+
+        let mut decision = HumanDecisionInput {
+            conflict_id: first.conflict_id.clone(),
+            expected_recommendation_revision: 0,
+            expected_human_revision: 1,
+            decision: ConflictDecision::KeepBoth,
+            keep: None,
+            effective_at: None,
+            reason: Some("because".to_string()),
+        };
+        let subject = review_approval_subject_digest(
+            &batch,
+            &[first.clone(), second.clone()],
+            &[decision.clone()],
+            "batch-review",
+            "alice",
+        )
+        .unwrap();
+        let first_proof = format!("approval-sha256-{}", "a".repeat(64));
+        assert_eq!(
+            save_human_decisions_anchored(
+                &workspace,
+                &batch.id,
+                "alice",
+                &[decision.clone()],
+                &first_proof,
+                "batch-review",
+                subject,
+                20,
+            )
+            .unwrap(),
+            1
+        );
+        batch = load_batch(&workspace, &batch.id).unwrap();
+        let items = load_batch_items(&workspace, &batch).unwrap();
+        first = items
+            .iter()
+            .find(|item| item.conflict_id == first.conflict_id)
+            .unwrap()
+            .clone();
+        let untouched = items
+            .iter()
+            .find(|item| item.conflict_id == second.conflict_id)
+            .unwrap();
+        assert_eq!(batch.ledger_version, CURRENT_LEDGER_VERSION);
+        assert_eq!(first.ledger_version, CURRENT_LEDGER_VERSION);
+        assert_eq!(first.human_revision, 2);
+        assert_eq!(untouched.ledger_version, LEGACY_LEDGER_VERSION);
+        assert_eq!(
+            untouched.approval_status(),
+            ApprovalAnchorStatus::LegacyUnanchored
+        );
+        let current_conflicts = vec![fixture_conflict(&first), fixture_conflict(untouched)];
+        let unready = plan_batch(&workspace, &batch.id, &current_conflicts).unwrap_err();
+        assert!(unready.to_string().contains("no anchored human decision"));
+
+        decision.expected_human_revision = 2;
+        let second_subject = review_approval_subject_digest(
+            &batch,
+            &items,
+            &[decision.clone()],
+            "batch-review",
+            "alice",
+        )
+        .unwrap();
+        let second_proof = format!("approval-sha256-{}", "b".repeat(64));
+        assert_eq!(
+            save_human_decisions_anchored(
+                &workspace,
+                &batch.id,
+                "alice",
+                &[decision],
+                &second_proof,
+                "batch-review",
+                second_subject,
+                21,
+            )
+            .unwrap(),
+            1
+        );
+        let migrated = load_batch_items(&workspace, &batch).unwrap();
+        let reattested = migrated
+            .iter()
+            .find(|item| item.conflict_id == first.conflict_id)
+            .unwrap();
+        assert_eq!(reattested.human_revision, 3);
+        assert_eq!(
+            reattested.human_approval_id.as_deref(),
+            Some(second_proof.as_str())
+        );
+        let links = expected_approval_links(&workspace).unwrap();
+        assert_eq!(links.len(), 2);
+        assert!(
+            links.iter().all(|link| {
+                link.kind == ProofKind::ConflictReview && link.subject_id == batch.id
+            })
+        );
+        assert!(
+            links
+                .iter()
+                .any(|link| { link.proof_id == first_proof && link.subject_digest == subject })
+        );
+        assert!(links.iter().any(|link| {
+            link.proof_id == second_proof && link.subject_digest == second_subject
+        }));
+    }
+
+    #[test]
+    fn review_proof_cannot_be_attached_to_an_unsigned_item_in_the_same_batch() {
+        let mut first = fixture_item(CURRENT_LEDGER_VERSION, 'a');
+        first.decision = None;
+        first.keep = None;
+        first.effective_at = None;
+        first.human_reason = None;
+        first.human_decided_by = None;
+        first.human_approval_id = None;
+        first.human_approval_action = None;
+        first.human_approval_subject_digest = None;
+        first.human_decided_at = None;
+        first.human_revision = 0;
+        let mut second = first.clone();
+        second.conflict_id = "conflict-3333333333333333".to_string();
+        second.evidence_hash = "evidence-4444444444444444".to_string();
+        second.memory_ids = vec!["memory-c".to_string(), "memory-d".to_string()];
+        second.body_refs = vec![
+            "memory-c=body-cccccccccccccccc".to_string(),
+            "memory-d=body-dddddddddddddddd".to_string(),
+        ];
+        second.provenance_refs = vec![
+            "memory-c=provenance-cccccccccccccccc".to_string(),
+            "memory-d=provenance-dddddddddddddddd".to_string(),
+        ];
+        let mut batch = fixture_batch(CURRENT_LEDGER_VERSION);
+        batch.conflict_ids = vec![first.conflict_id.clone(), second.conflict_id.clone()];
+        let decision = HumanDecisionInput {
+            conflict_id: first.conflict_id.clone(),
+            expected_recommendation_revision: 0,
+            expected_human_revision: 0,
+            decision: ConflictDecision::KeepBoth,
+            keep: None,
+            effective_at: None,
+            reason: Some("because".to_string()),
+        };
+        let subject = review_approval_subject_digest(
+            &batch,
+            &[first.clone(), second.clone()],
+            std::slice::from_ref(&decision),
+            "batch-review",
+            "alice",
+        )
+        .unwrap();
+        let proof_id = format!("approval-sha256-{}", "a".repeat(64));
+
+        let created_first = fixture_history("created", &first, CURRENT_LEDGER_VERSION);
+        let created_second = fixture_history("created", &second, CURRENT_LEDGER_VERSION);
+        let mut reviewed_first = first.clone();
+        reviewed_first.decision = Some(decision.decision);
+        reviewed_first.human_reason = decision.reason.clone();
+        reviewed_first.human_decided_by = Some("alice".to_string());
+        reviewed_first.human_approval_id = Some(proof_id.clone());
+        reviewed_first.human_approval_action = Some("batch-review".to_string());
+        reviewed_first.human_approval_subject_digest = Some(hex_digest(&subject));
+        reviewed_first.human_decided_at = Some("10".to_string());
+        reviewed_first.human_revision = 1;
+        let reviewed_history =
+            fixture_history("human-decided", &reviewed_first, CURRENT_LEDGER_VERSION);
+
+        let batches = BTreeMap::from([(batch.id.clone(), batch.clone())]);
+        let valid_items = BTreeMap::from([
+            (
+                (batch.id.clone(), reviewed_first.conflict_id.clone()),
+                reviewed_first.clone(),
+            ),
+            (
+                (batch.id.clone(), second.conflict_id.clone()),
+                second.clone(),
+            ),
+        ]);
+        validate_ledger_links(
+            &batches,
+            &valid_items,
+            &[
+                created_first.clone(),
+                created_second.clone(),
+                reviewed_history.clone(),
+            ],
+        )
+        .unwrap();
+
+        let mut forged_second = second;
+        forged_second.decision = Some(ConflictDecision::KeepBoth);
+        forged_second.human_reason = Some("because".to_string());
+        forged_second.human_decided_by = Some("alice".to_string());
+        forged_second.human_approval_id = Some(proof_id);
+        forged_second.human_approval_action = Some("batch-review".to_string());
+        forged_second.human_approval_subject_digest = Some(hex_digest(&subject));
+        forged_second.human_decided_at = Some("10".to_string());
+        forged_second.human_revision = 1;
+        let forged_history =
+            fixture_history("human-decided", &forged_second, CURRENT_LEDGER_VERSION);
+        let forged_items = BTreeMap::from([
+            (
+                (batch.id.clone(), reviewed_first.conflict_id.clone()),
+                reviewed_first,
+            ),
+            (
+                (batch.id.clone(), forged_second.conflict_id.clone()),
+                forged_second,
+            ),
+        ]);
+        let error = validate_ledger_links(
+            &batches,
+            &forged_items,
+            &[
+                created_first,
+                created_second,
+                reviewed_history,
+                forged_history,
+            ],
+        )
+        .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("does not match its exact human-decision history set"),
+            "{error:?}"
+        );
+    }
+
+    #[test]
+    fn stale_apply_subject_cannot_be_rebound_to_a_new_review_digest() {
+        let mut item = fixture_item(CURRENT_LEDGER_VERSION, 'a');
+        let mut batch = fixture_batch(CURRENT_LEDGER_VERSION);
+        let created = fixture_history("created", &item, CURRENT_LEDGER_VERSION);
+        item.decision = None;
+        item.human_reason = None;
+        item.human_decided_by = None;
+        item.human_approval_id = None;
+        item.human_approval_action = None;
+        item.human_approval_subject_digest = None;
+        item.human_decided_at = None;
+        item.human_revision = 0;
+        let decision = HumanDecisionInput {
+            conflict_id: item.conflict_id.clone(),
+            expected_recommendation_revision: 0,
+            expected_human_revision: 0,
+            decision: ConflictDecision::KeepBoth,
+            keep: None,
+            effective_at: None,
+            reason: Some("because".to_string()),
+        };
+        let review_subject = review_approval_subject_digest(
+            &batch,
+            std::slice::from_ref(&item),
+            std::slice::from_ref(&decision),
+            "batch-review",
+            "alice",
+        )
+        .unwrap();
+        item.decision = Some(ConflictDecision::KeepBoth);
+        item.human_reason = decision.reason;
+        item.human_decided_by = Some("alice".to_string());
+        item.human_approval_id = Some(format!("approval-sha256-{}", "a".repeat(64)));
+        item.human_approval_action = Some("batch-review".to_string());
+        item.human_approval_subject_digest = Some(hex_digest(&review_subject));
+        item.human_decided_at = Some("10".to_string());
+        item.human_revision = 1;
+        let human = fixture_history("human-decided", &item, CURRENT_LEDGER_VERSION);
+
+        let review_digest = review_digest_items(&batch, &[&item]);
+        batch.state = BatchState::Applied;
+        batch.approved_digest = Some(review_digest.clone());
+        batch.final_approved_by = Some("approver".to_string());
+        batch.final_approval_id = Some(format!("approval-sha256-{}", "b".repeat(64)));
+        let stale_subject = apply_subject_digest_from_parts(
+            &batch.id,
+            &format!("review-sha256-{}", "f".repeat(64)),
+            "approver",
+            vec![(
+                item.conflict_id.clone(),
+                item.human_approval_id.clone().unwrap(),
+            )],
+        )
+        .unwrap();
+        batch.final_approval_subject_digest = Some(hex_digest(&stale_subject));
+        batch.applied_at = Some("11".to_string());
+        let mut applied = fixture_history("applied", &item, CURRENT_LEDGER_VERSION);
+        applied.decision = item.decision;
+        applied.actor = batch.final_approved_by.clone();
+        applied.approval_id = batch.final_approval_id.clone();
+        applied.approval_action = Some("apply".to_string());
+        applied.approval_subject_digest = batch.final_approval_subject_digest.clone();
+        applied.reason = item.human_reason.clone();
+        applied.occurred_at = batch.applied_at.clone().unwrap();
+        applied.review_digest = Some(review_digest);
+        applied.human_revision = Some(item.human_revision);
+        let batches = BTreeMap::from([(batch.id.clone(), batch)]);
+        let items = BTreeMap::from([((item.batch_id.clone(), item.conflict_id.clone()), item)]);
+        let error =
+            validate_ledger_links(&batches, &items, &[created, human, applied]).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("approval subject does not match its exact frozen review"),
+            "{error:?}"
+        );
+    }
+
+    #[test]
+    fn applied_v2_links_remain_valid_and_legacy_unanchored() {
+        let mut batch = fixture_batch(LEGACY_LEDGER_VERSION);
+        let item = fixture_item(LEGACY_LEDGER_VERSION, 'a');
+        let digest = review_digest_items(&batch, &[&item]);
+        batch.state = BatchState::Applied;
+        batch.approved_digest = Some(digest.clone());
+        batch.final_approved_by = Some("legacy-approver".to_string());
+        batch.applied_at = Some("11".to_string());
+        let created = fixture_history("created", &item, LEGACY_LEDGER_VERSION);
+        let human = fixture_history("human-decided", &item, LEGACY_LEDGER_VERSION);
+        let mut applied = fixture_history("applied", &item, LEGACY_LEDGER_VERSION);
+        applied.decision = item.decision;
+        applied.actor = batch.final_approved_by.clone();
+        applied.reason = item.human_reason.clone();
+        applied.occurred_at = batch.applied_at.clone().unwrap();
+        applied.review_digest = Some(digest);
+        applied.human_revision = Some(item.human_revision);
+        let batches = BTreeMap::from([(batch.id.clone(), batch.clone())]);
+        let items = BTreeMap::from([((item.batch_id.clone(), item.conflict_id.clone()), item)]);
+        validate_ledger_links(&batches, &items, &[created, human, applied]).unwrap();
+        assert_eq!(
+            batch.approval_status(),
+            ApprovalAnchorStatus::LegacyUnanchored
+        );
+
+        let temporary = tempfile::tempdir().unwrap();
+        let workspace = Workspace::new(&crate::config::ProfileConfig {
+            name: "test".to_string(),
+            root: temporary.path().to_path_buf(),
+            storage: crate::config::StorageMode::Local,
+        });
+        workspace.ensure_layout().unwrap();
+        ensure_batch_layout(&workspace, &batch.id).unwrap();
+        let item = items.values().next().unwrap();
+        write_new_regular(
+            &batch_manifest_path(&workspace, &batch.id).unwrap(),
+            &render_batch(&batch),
+            "test batch",
+        )
+        .unwrap();
+        write_new_regular(
+            &batch_item_path(&workspace, &batch.id, &item.conflict_id).unwrap(),
+            &render_item(item),
+            "test item",
+        )
+        .unwrap();
+        let mut unreviewed = item.clone();
+        unreviewed.decision = None;
+        unreviewed.human_reason = None;
+        unreviewed.human_decided_by = None;
+        unreviewed.human_decided_at = None;
+        unreviewed.human_revision = 0;
+        let mut created = HistoryEvent::from_item("created", &unreviewed, Some("rem"), None);
+        created.occurred_at = batch.created_at.clone();
+        write_history_event(&workspace, &created).unwrap();
+        let mut human = HistoryEvent::from_item(
+            "human-decided",
+            item,
+            item.human_decided_by.as_deref(),
+            item.human_reason.as_deref(),
+        );
+        human.occurred_at = item.human_decided_at.clone().unwrap();
+        write_history_event(&workspace, &human).unwrap();
+        let mut applied = HistoryEvent::from_item(
+            "applied",
+            item,
+            batch.final_approved_by.as_deref(),
+            item.human_reason.as_deref(),
+        );
+        applied.occurred_at = batch.applied_at.clone().unwrap();
+        applied.review_digest = batch.approved_digest.clone();
+        write_history_event(&workspace, &applied).unwrap();
+        assert_eq!(
+            applied_v2_batch_ids(&workspace).unwrap(),
+            vec![batch.id.clone()]
+        );
+        assert!(expected_approval_links(&workspace).unwrap().is_empty());
+    }
+
     #[test]
     fn recommendation_manifest_rejects_human_fields() {
         let raw = r#"
@@ -3281,6 +5713,7 @@ human_decided_by = "forged"
     #[test]
     fn blank_human_choice_never_accepts_a_recommendation() {
         let item = ConflictBatchItem {
+            ledger_version: CURRENT_LEDGER_VERSION,
             batch_id: "batch-0000000000000000".to_string(),
             conflict_id: "conflict-0000000000000000".to_string(),
             evidence_hash: "evidence-0000000000000000".to_string(),
@@ -3304,6 +5737,9 @@ human_decided_by = "forged"
             effective_at: None,
             human_reason: None,
             human_decided_by: None,
+            human_approval_id: None,
+            human_approval_action: None,
+            human_approval_subject_digest: None,
             human_decided_at: None,
             human_revision: 0,
         };

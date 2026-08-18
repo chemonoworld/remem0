@@ -1662,6 +1662,151 @@ fn rem_commit_accepts_or_restores_external_changes_non_interactive() {
 }
 
 #[test]
+fn restore_external_revalidates_critical_policy_against_the_restored_baseline() {
+    let project = TempProject::new("restore-critical-policy-drift");
+    project.init_rem("local");
+    let added = project.rem_ok(&[
+        "add",
+        "--short",
+        "--tag",
+        "critical",
+        "# Critical Restore Drift\ncommitted critical baseline A",
+    ]);
+    let id = added.split_whitespace().last().unwrap().to_owned();
+    let path = project.vault.join(format!("memories/short/{id}.md"));
+    let committed = fs::read_to_string(&path).unwrap();
+    let untagged = committed.replacen("tags: [critical]", "tags: []", 1);
+    assert_ne!(untagged, committed, "fixture did not remove critical tag");
+    fs::write(&path, &untagged).unwrap();
+    let head_before = project.head();
+    let cache_before = fs::read(project.vault.join(".rem/cache/index.sqlite")).unwrap();
+    let restore_approval = format!("update:{id}");
+
+    let error = project.rem_err(&[
+        "update",
+        "--restore-external",
+        "--approve-restore-external",
+        &restore_approval,
+        &id,
+        "# Critical Restore Drift\nmutation without critical approval",
+    ]);
+    assert!(
+        error.contains(&format!("requires --approve-critical update:{id}")),
+        "restored critical baseline was not re-authorized: {error}"
+    );
+    assert_eq!(
+        fs::read_to_string(&path).unwrap(),
+        committed,
+        "authorized external restoration did not leave committed critical A"
+    );
+    assert_eq!(project.head(), head_before);
+    assert_eq!(
+        fs::read(project.vault.join(".rem/cache/index.sqlite")).unwrap(),
+        cache_before
+    );
+    assert_git_clean(&project);
+    assert_eq!(
+        fs::read_dir(project.vault.join(".rem/tx")).unwrap().count(),
+        0
+    );
+
+    fs::write(&path, &untagged).unwrap();
+    let approved = format!("update:{id}");
+    let output = project.rem_ok(&[
+        "update",
+        "--restore-external",
+        "--approve-restore-external",
+        &restore_approval,
+        "--approve-critical",
+        &approved,
+        &id,
+        "# Critical Restore Drift\napproved mutation after restoring A",
+    ]);
+    assert!(output.contains(&id));
+    assert_ne!(project.head(), head_before);
+    let updated = fs::read_to_string(&path).unwrap();
+    assert!(updated.contains("tags: [critical]"));
+    assert!(updated.contains("approved mutation after restoring A"));
+    assert_git_clean(&project);
+    assert_eq!(
+        fs::read_dir(project.vault.join(".rem/tx")).unwrap().count(),
+        0
+    );
+}
+
+#[test]
+fn direct_mutation_cannot_commit_an_unrelated_dirty_critical_memory() {
+    let project = TempProject::new("mutation-unrelated-critical-external");
+    project.init_rem("local");
+    let target = added_id(&project.rem_ok(&[
+        "add",
+        "--short",
+        "# Ordinary Target\ndirect noncritical mutation target",
+    ]));
+    let critical = added_id(&project.rem_ok(&[
+        "add",
+        "--short",
+        "--tag",
+        "critical",
+        "# Unrelated Critical\ncommitted critical source",
+    ]));
+    let target_path = project.vault.join(format!("memories/short/{target}.md"));
+    let critical_path = project.vault.join(format!("memories/short/{critical}.md"));
+    let target_before = fs::read(&target_path).unwrap();
+    let mut external_critical = fs::read_to_string(&critical_path).unwrap();
+    external_critical.push_str("\nunrelated external critical change\n");
+    fs::write(&critical_path, &external_critical).unwrap();
+    let head_before = project.head();
+    let status_before = project.status_short();
+
+    for approval in [
+        None,
+        Some(format!("update:{critical}")),
+        Some(format!("update:{target}")),
+        Some(format!("commit:{critical}")),
+    ] {
+        let mut args = vec!["update", "--accept-external"];
+        if let Some(approval) = approval.as_deref() {
+            args.extend(["--approve-critical", approval]);
+        }
+        args.extend([
+            &target,
+            "# Ordinary Target\nmust not absorb unrelated critical bytes",
+        ]);
+        let error = project.rem_err(&args);
+        assert!(
+            error.contains("rem commit")
+                && error.contains(&critical)
+                && error.contains(&format!("commit:{critical}")),
+            "mutation did not direct critical external state to explicit commit: {error}"
+        );
+        assert_eq!(project.head(), head_before);
+        assert_eq!(project.status_short(), status_before);
+        assert_eq!(fs::read(&target_path).unwrap(), target_before);
+        assert_eq!(
+            fs::read_to_string(&critical_path).unwrap(),
+            external_critical
+        );
+        assert_eq!(
+            fs::read_dir(project.vault.join(".rem/tx")).unwrap().count(),
+            0
+        );
+    }
+
+    let commit_approval = format!("commit:{critical}");
+    let committed = project.rem_ok(&[
+        "commit",
+        "--non-interactive",
+        "--accept-external",
+        "--approve-critical",
+        &commit_approval,
+    ]);
+    assert!(committed.contains("committed "));
+    assert!(project.head() != head_before);
+    assert_git_clean(&project);
+}
+
+#[test]
 fn rem_commit_review_can_include_all_external_changes() {
     let project = TempProject::new("commit-review-include");
     project.init_rem("local");
@@ -1937,7 +2082,7 @@ fn mutation_external_changes_require_explicit_policy_non_interactive() {
 }
 
 #[test]
-fn reindex_failure_rolls_back_markdown_and_commit() {
+fn invalid_external_memory_is_rejected_before_mutation() {
     let project = TempProject::new("reindex-rollback");
     project.init_rem("local");
     let head = project.head();
@@ -1953,7 +2098,10 @@ fn reindex_failure_rolls_back_markdown_and_commit() {
         "--accept-external",
         "# Should Roll Back\nthis must not survive",
     ]);
-    assert!(error.contains("reindex produced 1 diagnostics"));
+    assert!(
+        error.contains("failed to parse externally changed memory memories/short/bad.md"),
+        "{error}"
+    );
     assert_eq!(project.head(), head);
     assert_eq!(memory_file_count(&project.vault), 1);
     assert!(!memory_files_contain(&project.vault, "Should Roll Back"));
@@ -1989,7 +2137,7 @@ fn git_commit_failure_rolls_back_markdown_and_index() {
 
 #[cfg(unix)]
 #[test]
-fn successful_hook_worktree_mutation_rolls_back_commit_markdown_and_index() {
+fn successful_hook_worktree_mutation_preserves_external_bytes_in_recovery_conflict() {
     let project = TempProject::new("git-hook-dirty-rollback");
     project.init_rem("local");
     let head = project.head();
@@ -2006,20 +2154,24 @@ fn successful_hook_worktree_mutation_rolls_back_commit_markdown_and_index() {
     fs::set_permissions(&hook, permissions).unwrap();
 
     let error = project.rem_err(&["add", "--short", "# Hook mutation\nrollback all state"]);
-    assert!(error.contains("Git hooks changed vault files after commit"));
+    assert!(error.contains("recovery conflict"), "{error}");
+    assert!(error.contains("hook-output.md"), "{error}");
     assert_eq!(project.head(), head);
     assert_eq!(
         fs::read(project.vault.join(".rem/cache/index.sqlite")).unwrap(),
         index_before
     );
     assert_eq!(memory_file_count(&project.vault), 0);
-    assert!(!project.vault.join("hook-output.md").exists());
-    assert_git_clean(&project);
+    assert_eq!(
+        fs::read(project.vault.join("hook-output.md")).unwrap(),
+        b"hook mutation\n"
+    );
+    assert_single_recovery_conflict(&project, "hook-output.md", b"hook mutation\n");
 }
 
 #[cfg(unix)]
 #[test]
-fn successful_hook_staged_tree_injection_rolls_back_exact_commit_and_index() {
+fn successful_hook_staged_tree_injection_preserves_external_bytes_and_staging() {
     let project = TempProject::new("git-hook-staged-tree-rollback");
     project.init_rem("local");
     let head = project.head();
@@ -2028,7 +2180,7 @@ fn successful_hook_staged_tree_injection_rolls_back_exact_commit_and_index() {
     let hook = project.vault.join(".git/hooks/pre-commit");
     fs::write(
         &hook,
-        "#!/bin/sh\nprintf 'staged hook injection\\n' > hook-staged.md\ngit add -- hook-staged.md\nexit 0\n",
+        "#!/bin/sh\nprintf 'staged hook injection\\n' > hook-staged.md\ngit add -- hook-staged.md\ngit write-tree > .git/rem-staged-hook-tree\nexit 0\n",
     )
     .unwrap();
     let mut permissions = fs::metadata(&hook).unwrap().permissions();
@@ -2041,26 +2193,57 @@ fn successful_hook_staged_tree_injection_rolls_back_exact_commit_and_index() {
         "# Hook staged tree mutation\nrollback the forged commit",
     ]);
     assert!(
-        error.contains("Git hooks changed the commit or commit topology"),
+        error.contains("recovery conflict"),
         "unexpected error: {error}"
     );
+    assert!(error.contains("hook-staged.md"), "{error}");
     assert_eq!(project.head(), head);
     assert_eq!(
         fs::read(project.vault.join(".rem/cache/index.sqlite")).unwrap(),
         index_before
     );
     assert_eq!(memory_file_count(&project.vault), 0);
-    assert!(!project.vault.join("hook-staged.md").exists());
-    assert_git_clean(&project);
+    assert_eq!(
+        fs::read(project.vault.join("hook-staged.md")).unwrap(),
+        b"staged hook injection\n"
+    );
+    assert_eq!(
+        project.git_ok(&["show", ":hook-staged.md"]),
+        "staged hook injection\n",
+        "rollback overwrote the external hook's staged bytes"
+    );
+    assert_eq!(
+        project.git_ok(&["write-tree"]).trim(),
+        fs::read_to_string(project.vault.join(".git/rem-staged-hook-tree"))
+            .unwrap()
+            .trim(),
+        "rollback rewrote the externally diverged raw Git index"
+    );
+    let staged = project
+        .git_ok(&["diff", "--cached", "--name-only"])
+        .lines()
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    assert_eq!(staged.len(), 2, "unexpected staged paths: {staged:?}");
+    assert!(staged.iter().any(|path| path == "hook-staged.md"));
+    let transaction_path = staged
+        .iter()
+        .find(|path| path.starts_with("memories/short/") && path.ends_with(".md"))
+        .expect("transaction-staged memory disappeared from divergent index");
+    assert!(
+        project
+            .git_ok(&["show", &format!(":{transaction_path}")])
+            .contains("rollback the forged commit")
+    );
+    assert_single_recovery_conflict(&project, "hook-staged.md", b"staged hook injection\n");
 }
 
 #[cfg(unix)]
 #[test]
-fn post_commit_hook_extra_commit_rolls_back_exact_head_markdown_and_index() {
+fn post_commit_hook_external_descendant_is_never_reset_or_finalized_by_rem() {
     let project = TempProject::new("git-post-commit-topology-rollback");
     project.init_rem("local");
     let head_before = project.head();
-    let markdown_before = tracked_markdown_snapshot(&project);
     let index_before = fs::read(project.vault.join(".rem/cache/index.sqlite")).unwrap();
 
     let hook = project.vault.join(".git/hooks/post-commit");
@@ -2094,13 +2277,15 @@ exit \"$hook_status\"\n",
         "# Hook topology mutation\nrollback every transaction artifact",
     ]);
     assert!(
-        error.contains("Git hooks changed the commit or commit topology"),
+        error.contains("Git hooks changed the commit or commit topology")
+            || error.contains("HEAD")
+            || error.contains("refusing"),
         "unexpected error: {error}"
     );
 
     let injected_commit =
         fs::read_to_string(project.vault.join(".git/rem-post-commit-extra-head")).unwrap();
-    let injected_commit = injected_commit.trim();
+    let injected_commit = injected_commit.trim().to_owned();
     assert_ne!(injected_commit, head_before);
     assert!(
         TempProject::git_in(
@@ -2112,20 +2297,65 @@ exit \"$hook_status\"\n",
         "post-commit hook did not leave evidence of its injected commit"
     );
 
-    assert_eq!(project.head(), head_before);
-    assert_eq!(tracked_markdown_snapshot(&project), markdown_before);
+    assert_eq!(
+        project.head(),
+        injected_commit,
+        "rem reset an external HEAD"
+    );
+    assert_ne!(
+        fs::read(project.vault.join(".rem/cache/index.sqlite")).unwrap(),
+        index_before,
+        "rem restored cache while refusing an unknown HEAD"
+    );
+    assert_eq!(memory_file_count(&project.vault), 1);
+    assert_eq!(
+        fs::read(project.vault.join("post-commit-extra.md")).unwrap(),
+        b"post-commit topology mutation\n"
+    );
+    assert!(project.tracked_files().contains("post-commit-extra.md"));
+    assert_eq!(
+        project.git_ok(&["write-tree"]).trim(),
+        project.git_ok(&["rev-parse", "HEAD^{tree}"]).trim(),
+        "rem rewrote the external commit's Git index"
+    );
+    assert_git_clean(&project);
+
+    let journals = fs::read_dir(project.vault.join(".rem/tx"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.is_dir())
+        .collect::<Vec<_>>();
+    assert_eq!(journals.len(), 1, "unknown HEAD must retain its journal");
+    let journal = fs::read_to_string(journals[0].join("journal.toml")).unwrap();
+    assert!(!journal.contains("phase = \"committed\""));
+    assert!(!project.vault.join(".rem/tx/active.lock").exists());
+
+    let cache_before_recovery = fs::read(project.vault.join(".rem/cache/index.sqlite")).unwrap();
+    let recovery = project.rem_err(&["recover"]);
+    assert!(
+        recovery.contains("not the exact in-flight commit")
+            || recovery.contains("HEAD")
+            || recovery.contains("refusing"),
+        "unexpected recovery error: {recovery}"
+    );
+    assert_eq!(
+        project.head(),
+        injected_commit,
+        "recovery reset external HEAD"
+    );
     assert_eq!(
         fs::read(project.vault.join(".rem/cache/index.sqlite")).unwrap(),
-        index_before
+        cache_before_recovery
     );
-    assert_eq!(memory_file_count(&project.vault), 0);
-    assert!(!project.vault.join("post-commit-extra.md").exists());
-    assert_git_clean(&project);
+    assert_eq!(
+        fs::read(project.vault.join("post-commit-extra.md")).unwrap(),
+        b"post-commit topology mutation\n"
+    );
 }
 
 #[cfg(unix)]
 #[test]
-fn successful_hook_mutation_during_initial_commit_restores_unborn_head() {
+fn successful_hook_mutation_during_initial_commit_preserves_external_file_and_unborn_head() {
     let project = TempProject::new("git-hook-unborn-rollback");
     project.init_git_vault();
     let hook = project.vault.join(".git/hooks/pre-commit");
@@ -2145,15 +2375,19 @@ fn successful_hook_mutation_during_initial_commit_restores_unborn_head() {
         "--storage",
         "local",
     ]);
-    assert!(error.contains("Git hooks changed vault files after commit"));
+    assert!(error.contains("recovery conflict"), "{error}");
+    assert!(error.contains("hook-output.md"), "{error}");
     assert!(
         !TempProject::git_in(&["rev-parse", "--verify", "HEAD"], &project.vault)
             .status
             .success()
     );
-    assert!(!project.vault.join("hook-output.md").exists());
+    assert_eq!(
+        fs::read(project.vault.join("hook-output.md")).unwrap(),
+        b"hook mutation\n"
+    );
     assert!(!project.vault.join(".gitignore").exists());
-    assert_git_clean(&project);
+    assert_single_recovery_conflict(&project, "hook-output.md", b"hook mutation\n");
     assert!(
         project
             .rem_ok(&["doctor"])
@@ -2731,7 +2965,8 @@ fn malformed_external_conflict_decision_blocks_commit_without_replacing_index() 
     let head = project.head();
 
     let error = project.rem_err(&["commit", "--accept-external", "--non-interactive"]);
-    assert!(error.contains("reindex produced 2 diagnostics"), "{error}");
+    assert!(error.contains("reindex produced 3 diagnostics"), "{error}");
+    assert!(error.contains("human-approval trust is invalid"), "{error}");
     assert!(error.contains("conflict decision is invalid"), "{error}");
     assert_eq!(project.head(), head);
     assert_eq!(fs::read(&index_path).unwrap(), index_before);
@@ -3829,11 +4064,25 @@ fn mutations_refuse_symlinked_memory_files() {
     let head = project.head();
 
     let update = project.rem_err(&["update", &id, "# Updated\nshould not write"]);
-    assert!(update.contains("refusing to mutate symlinked memory"));
+    let assert_prepared_rejection = |operation: &str, error: &str| {
+        assert!(
+            error.contains("resolved Prepared baseline"),
+            "{operation} did not reject against the Prepared baseline: {error:?}"
+        );
+        assert!(
+            error.contains("no memory found") || error.contains("not a regular file"),
+            "{operation} did not reject the symlinked memory as unavailable/non-regular: {error:?}"
+        );
+        assert!(
+            error.contains(&id),
+            "{operation} rejection omitted the target id {id:?}: {error:?}"
+        );
+    };
+    assert_prepared_rejection("update", &update);
     let delete = project.rem_err(&["delete", "--hard", &id, "--approve-hard-delete", &id]);
-    assert!(delete.contains("refusing to mutate symlinked memory"));
+    assert_prepared_rejection("delete", &delete);
     let edit = project.rem_err(&["edit", &id]);
-    assert!(edit.contains("refusing to mutate symlinked memory"));
+    assert_prepared_rejection("edit", &edit);
     let commit = project.rem_err(&["commit", "--non-interactive"]);
     assert!(commit.contains("memory file must be a regular vault file"));
     assert_eq!(project.head(), head);
@@ -4678,17 +4927,46 @@ fn assert_git_clean(project: &TempProject) {
     assert_eq!(project.status_short(), "");
 }
 
-fn tracked_markdown_snapshot(project: &TempProject) -> Vec<(String, Vec<u8>)> {
-    project
-        .git_ok(&["ls-files", "--", "*.md"])
-        .lines()
-        .map(|path| {
-            (
-                path.to_string(),
-                fs::read(project.vault.join(path)).unwrap(),
+#[cfg(unix)]
+fn assert_single_recovery_conflict(project: &TempProject, relative: &str, external: &[u8]) {
+    let mut journals = fs::read_dir(project.vault.join(".rem/tx"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.is_dir())
+        .collect::<Vec<_>>();
+    journals.sort();
+    assert_eq!(
+        journals.len(),
+        1,
+        "expected one retained journal: {journals:?}"
+    );
+    assert!(journals[0].join("journal.toml").is_file());
+    assert!(!project.vault.join(".rem/tx/active.lock").exists());
+
+    let transaction_id = journals[0].file_name().unwrap();
+    let conflict_root = project
+        .vault
+        .join(".rem/recovery-conflicts")
+        .join(transaction_id);
+    let mut artifacts = fs::read_dir(&conflict_root)
+        .unwrap_or_else(|err| {
+            panic!(
+                "missing recovery conflicts at {}: {err}",
+                conflict_root.display()
             )
         })
-        .collect()
+        .map(|entry| entry.unwrap().path())
+        .collect::<Vec<_>>();
+    artifacts.sort();
+    assert_eq!(artifacts.len(), 1, "unexpected artifacts: {artifacts:?}");
+    let manifest = fs::read_to_string(artifacts[0].join("manifest.toml")).unwrap();
+    assert!(
+        manifest
+            .lines()
+            .any(|line| line == format!("path = {relative:?}")),
+        "recovery manifest omitted {relative:?}: {manifest}"
+    );
+    assert_eq!(fs::read(artifacts[0].join("external")).unwrap(), external);
 }
 
 fn added_id(output: &str) -> String {

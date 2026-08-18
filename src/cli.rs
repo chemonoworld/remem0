@@ -31,7 +31,7 @@ struct CommandCategory {
 const COMMAND_CATEGORIES: &[CommandCategory] = &[
     CommandCategory {
         heading: "Setup & Configuration",
-        commands: &["configure", "init", "profile", "config"],
+        commands: &["configure", "init", "profile", "config", "approval"],
     },
     CommandCategory {
         heading: "Read & Search",
@@ -168,6 +168,11 @@ pub enum Command {
         #[command(subcommand)]
         command: ProfileCommand,
     },
+    #[command(about = "Manage the human-approval trust anchor.")]
+    Approval {
+        #[command(subcommand)]
+        command: ApprovalCommand,
+    },
     #[command(about = "Add a short-term or long-term memory.")]
     Add(MemoryWriteArgs),
     #[command(about = "List memories.")]
@@ -242,6 +247,96 @@ pub enum ProfileCommand {
     },
     #[command(about = "Set the active profile.")]
     Use { name: String },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ApprovalCommand {
+    #[command(about = "Enroll the initial human-approval public key.")]
+    Enroll(ApprovalEnrollArgs),
+    #[command(about = "Rotate the enrolled human-approval public key.")]
+    Rotate(ApprovalRotateArgs),
+    #[command(about = "Show human-approval trust-anchor status.")]
+    Status,
+}
+
+#[derive(Clone, Debug, Args)]
+pub struct ApprovalProviderArgs {
+    #[arg(
+        long,
+        value_name = "ABSOLUTE_PATH",
+        value_parser = parse_absolute_path,
+        help = "Absolute path to the approval signer, supplied explicitly on the command line."
+    )]
+    pub approval_signer: Option<PathBuf>,
+    #[arg(
+        long,
+        value_name = "ABSOLUTE_PATH",
+        value_parser = parse_absolute_path,
+        help = "Absolute path to the signer security-key provider, supplied explicitly on the command line."
+    )]
+    pub approval_sk_provider: Option<PathBuf>,
+    #[arg(
+        long,
+        default_value_t = 120,
+        value_parser = clap::value_parser!(u64).range(1..=120),
+        help = "Maximum seconds to wait for the explicit approval signer."
+    )]
+    pub approval_timeout_seconds: u64,
+}
+
+impl Default for ApprovalProviderArgs {
+    fn default() -> Self {
+        Self {
+            approval_signer: None,
+            approval_sk_provider: None,
+            approval_timeout_seconds: 120,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Args)]
+pub struct ApprovalSigningArgs {
+    #[command(flatten)]
+    pub provider: ApprovalProviderArgs,
+    #[arg(
+        long,
+        value_name = "PATH",
+        help = "Approval signing-key path, supplied explicitly on the command line."
+    )]
+    pub approval_key: Option<PathBuf>,
+}
+
+#[derive(Debug, Args)]
+pub struct ApprovalEnrollArgs {
+    #[arg(long, value_name = "PATH")]
+    pub public_key: PathBuf,
+    #[arg(long, value_name = "SHA256:...")]
+    pub confirm_fingerprint: String,
+    #[command(flatten)]
+    pub signing: ApprovalSigningArgs,
+}
+
+#[derive(Debug, Args)]
+pub struct ApprovalRotateArgs {
+    #[arg(long, value_name = "PATH")]
+    pub public_key: PathBuf,
+    #[arg(long, value_name = "SHA256:...")]
+    pub confirm_fingerprint: String,
+    #[arg(long, value_name = "PATH")]
+    pub current_key: PathBuf,
+    #[arg(long, value_name = "PATH")]
+    pub new_key: PathBuf,
+    #[command(flatten)]
+    pub provider: ApprovalProviderArgs,
+}
+
+fn parse_absolute_path(value: &str) -> Result<PathBuf, String> {
+    let path = PathBuf::from(value);
+    if path.is_absolute() {
+        Ok(path)
+    } else {
+        Err("path must be absolute".to_string())
+    }
 }
 
 #[derive(Debug, Args)]
@@ -624,7 +719,12 @@ pub struct ConflictBatchRecommendArgs {
 #[derive(Debug, Args)]
 pub struct ConflictBatchReviewArgs {
     pub batch_id: String,
-    #[arg(long, default_value = "human", value_name = "IDENTITY")]
+    #[arg(
+        long,
+        default_value = "human",
+        value_name = "DISPLAY_LABEL",
+        help = "Unauthenticated display label recorded as metadata; never used for authentication."
+    )]
     pub reviewer: String,
     #[arg(
         long,
@@ -633,6 +733,8 @@ pub struct ConflictBatchReviewArgs {
         help = "Interactively replace an existing human decision; repeat for multiple items."
     )]
     pub revisit: Vec<String>,
+    #[command(flatten)]
+    pub signing: ApprovalSigningArgs,
 }
 
 #[derive(Debug, Args)]
@@ -645,8 +747,15 @@ pub struct ConflictBatchApplyArgs {
     pub batch_id: String,
     #[arg(long, value_name = "REVIEW_DIGEST")]
     pub approve: String,
-    #[arg(long, default_value = "human", value_name = "IDENTITY")]
+    #[arg(
+        long,
+        default_value = "human",
+        value_name = "DISPLAY_LABEL",
+        help = "Unauthenticated display label recorded as metadata; never used for authentication."
+    )]
     pub approver: String,
+    #[command(flatten)]
+    pub signing: ApprovalSigningArgs,
 }
 
 #[derive(Debug, Args)]
@@ -685,6 +794,8 @@ impl From<ConflictKindArg> for ConflictKind {
 pub struct ConflictAcceptArgs {
     #[command(flatten)]
     pub tx: MutationArgs,
+    #[command(flatten)]
+    pub signing: ApprovalSigningArgs,
     pub id: String,
     #[arg(long, value_name = "TEXT")]
     pub reason: Option<String>,
@@ -694,6 +805,8 @@ pub struct ConflictAcceptArgs {
 pub struct ConflictResolveArgs {
     #[command(flatten)]
     pub tx: MutationArgs,
+    #[command(flatten)]
+    pub signing: ApprovalSigningArgs,
     pub id: String,
     #[arg(
         long,
@@ -775,7 +888,27 @@ impl fmt::Display for ConfigKey {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
+
     use super::*;
+
+    fn assert_default_approval_signing(args: &ApprovalSigningArgs) {
+        assert_eq!(args.approval_key, None);
+        assert_eq!(args.provider.approval_signer, None);
+        assert_eq!(args.provider.approval_sk_provider, None);
+        assert_eq!(args.provider.approval_timeout_seconds, 120);
+    }
+
+    fn collect_long_options(command: &ClapCommand, options: &mut BTreeSet<String>) {
+        options.extend(
+            command
+                .get_arguments()
+                .filter_map(|argument| argument.get_long().map(str::to_owned)),
+        );
+        for subcommand in command.get_subcommands() {
+            collect_long_options(subcommand, options);
+        }
+    }
 
     fn supersede_args() -> SupersedeArgs {
         SupersedeArgs {
@@ -808,6 +941,245 @@ mod tests {
         args.source_id = None;
         args.tags.push("durable".to_string());
         assert!(args.has_metadata_overrides());
+    }
+
+    #[test]
+    fn approval_cli_supports_enroll_rotate_and_read_only_status() {
+        assert!(Cli::try_parse_from(["rem", "approval", "enroll"]).is_err());
+        let enrolled = Cli::try_parse_from([
+            "rem",
+            "approval",
+            "enroll",
+            "--public-key",
+            "owner.pub",
+            "--confirm-fingerprint",
+            "SHA256:enrollment",
+        ])
+        .unwrap();
+        match enrolled.command {
+            Some(Command::Approval {
+                command: ApprovalCommand::Enroll(args),
+            }) => {
+                assert_eq!(args.public_key, PathBuf::from("owner.pub"));
+                assert_eq!(args.confirm_fingerprint, "SHA256:enrollment");
+                assert_default_approval_signing(&args.signing);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let rotated = Cli::try_parse_from([
+            "rem",
+            "approval",
+            "rotate",
+            "--public-key",
+            "next-owner.pub",
+            "--confirm-fingerprint",
+            "SHA256:rotation",
+            "--current-key",
+            "current-key",
+            "--new-key",
+            "new-key",
+        ])
+        .unwrap();
+        match rotated.command {
+            Some(Command::Approval {
+                command: ApprovalCommand::Rotate(args),
+            }) => {
+                assert_eq!(args.public_key, PathBuf::from("next-owner.pub"));
+                assert_eq!(args.confirm_fingerprint, "SHA256:rotation");
+                assert_eq!(args.current_key, PathBuf::from("current-key"));
+                assert_eq!(args.new_key, PathBuf::from("new-key"));
+                assert_eq!(args.provider.approval_timeout_seconds, 120);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        assert!(matches!(
+            Cli::try_parse_from(["rem", "approval", "status"])
+                .unwrap()
+                .command,
+            Some(Command::Approval {
+                command: ApprovalCommand::Status
+            })
+        ));
+        assert!(
+            Cli::try_parse_from(["rem", "approval", "status", "--approval-key", "key"]).is_err(),
+            "approval status must not expose mutation or signing inputs"
+        );
+    }
+
+    #[test]
+    fn approval_provider_options_are_explicit_bounded_and_optional() {
+        let enrolled = Cli::try_parse_from([
+            "rem",
+            "approval",
+            "enroll",
+            "--public-key",
+            "owner.pub",
+            "--confirm-fingerprint",
+            "SHA256:enrollment",
+            "--approval-key",
+            "owner-key",
+            "--approval-signer",
+            "/opt/rem/approval-signer",
+            "--approval-sk-provider",
+            "/opt/rem/libsk-provider.so",
+            "--approval-timeout-seconds",
+            "45",
+        ])
+        .unwrap();
+        match enrolled.command {
+            Some(Command::Approval {
+                command: ApprovalCommand::Enroll(args),
+            }) => {
+                assert_eq!(args.signing.approval_key, Some(PathBuf::from("owner-key")));
+                assert_eq!(
+                    args.signing.provider.approval_signer,
+                    Some(PathBuf::from("/opt/rem/approval-signer"))
+                );
+                assert_eq!(
+                    args.signing.provider.approval_sk_provider,
+                    Some(PathBuf::from("/opt/rem/libsk-provider.so"))
+                );
+                assert_eq!(args.signing.provider.approval_timeout_seconds, 45);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        for invalid in ["0", "3601"] {
+            assert!(
+                Cli::try_parse_from([
+                    "rem",
+                    "approval",
+                    "enroll",
+                    "--public-key",
+                    "owner.pub",
+                    "--confirm-fingerprint",
+                    "SHA256:enrollment",
+                    "--approval-timeout-seconds",
+                    invalid,
+                ])
+                .is_err(),
+                "timeout {invalid} must be rejected"
+            );
+        }
+        assert!(
+            Cli::try_parse_from([
+                "rem",
+                "approval",
+                "enroll",
+                "--public-key",
+                "owner.pub",
+                "--confirm-fingerprint",
+                "SHA256:enrollment",
+                "--approval-signer",
+                "relative/signer",
+            ])
+            .is_err(),
+            "signer locations must be absolute"
+        );
+    }
+
+    #[test]
+    fn conflict_approval_signing_options_remain_optional_at_parse_time() {
+        let reviewed =
+            Cli::try_parse_from(["rem", "conflict", "batch", "review", "batch-1"]).unwrap();
+        match reviewed.command {
+            Some(Command::Conflict {
+                command:
+                    ConflictCommand::Batch {
+                        command: ConflictBatchCommand::Review(args),
+                    },
+            }) => assert_default_approval_signing(&args.signing),
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let applied = Cli::try_parse_from([
+            "rem",
+            "conflict",
+            "batch",
+            "apply",
+            "batch-1",
+            "--approve",
+            "review-1234",
+        ])
+        .unwrap();
+        match applied.command {
+            Some(Command::Conflict {
+                command:
+                    ConflictCommand::Batch {
+                        command: ConflictBatchCommand::Apply(args),
+                    },
+            }) => assert_default_approval_signing(&args.signing),
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        for arguments in [
+            vec!["rem", "conflict", "accept", "conflict-1"],
+            vec![
+                "rem",
+                "conflict",
+                "resolve",
+                "conflict-1",
+                "--keep",
+                "memory-1",
+            ],
+        ] {
+            assert!(
+                Cli::try_parse_from(arguments).is_ok(),
+                "compatibility conflict commands must defer proof requirements to runtime"
+            );
+        }
+    }
+
+    #[test]
+    fn approval_cli_has_no_bypass_disable_proof_import_or_verifier_flag() {
+        let mut command = <Cli as CommandFactory>::command();
+        command.build();
+        let mut options = BTreeSet::new();
+        collect_long_options(&command, &mut options);
+
+        let approval_options = options
+            .iter()
+            .filter(|option| option.contains("approval"))
+            .map(String::as_str)
+            .collect::<BTreeSet<_>>();
+        assert_eq!(
+            approval_options,
+            BTreeSet::from([
+                "approval-key",
+                "approval-signer",
+                "approval-sk-provider",
+                "approval-timeout-seconds",
+            ])
+        );
+        for forbidden in ["bypass", "disable", "proof", "verifier"] {
+            assert!(
+                options.iter().all(|option| !option.contains(forbidden)),
+                "CLI must not expose an approval {forbidden} flag: {options:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn conflict_actor_help_marks_labels_as_unauthenticated_metadata() {
+        let mut command = <Cli as CommandFactory>::command();
+        command.build();
+        let conflict = command
+            .find_subcommand_mut("conflict")
+            .expect("conflict command");
+        let batch = conflict
+            .find_subcommand_mut("batch")
+            .expect("conflict batch command");
+        for subcommand in ["review", "apply"] {
+            let help = batch
+                .find_subcommand_mut(subcommand)
+                .expect("batch subcommand")
+                .render_long_help()
+                .to_string();
+            assert!(help.contains("Unauthenticated display label"));
+            assert!(help.contains("never used for authentication"));
+        }
     }
 
     #[test]

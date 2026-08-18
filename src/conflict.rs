@@ -12,6 +12,7 @@ use crate::{
     frontmatter::{self, FieldValue},
     memory::{self, Memory, MemoryKind, MemoryScope, MemoryStatus, MemoryType},
     semantic::{self, SemanticExtraction, SemanticFact},
+    transaction,
     workspace::{self, Workspace},
 };
 
@@ -520,7 +521,7 @@ pub fn accept(
         reason,
     };
     let raw = render_acceptance(&conflict.id, &acceptance);
-    fs::write(&path, raw)
+    transaction::write_owned_regular(&path, raw.as_bytes())
         .wrap_err_with(|| format!("failed to write conflict decision {}", path.display()))?;
     Ok((acceptance, true))
 }
@@ -532,36 +533,39 @@ fn load_acceptances(
     Vec<DecisionDiagnostic>,
 )> {
     let dir = workspace.conflicts_dir();
-    match fs::symlink_metadata(&dir) {
-        Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_dir() => {
-            return Err(eyre!(
-                "conflict decision path {} must be a regular directory",
-                dir.display()
-            ));
+    let mut paths = if let Some(paths) = transaction::transaction_paths_under(&dir, false)? {
+        paths
+    } else {
+        match fs::symlink_metadata(&dir) {
+            Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_dir() => {
+                return Err(eyre!(
+                    "conflict decision path {} must be a regular directory",
+                    dir.display()
+                ));
+            }
+            Ok(_) => {}
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                return Ok((BTreeMap::new(), Vec::new()));
+            }
+            Err(err) => {
+                return Err(err).wrap_err_with(|| {
+                    format!(
+                        "failed to inspect conflict decision directory {}",
+                        dir.display()
+                    )
+                });
+            }
         }
-        Ok(_) => {}
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {
-            return Ok((BTreeMap::new(), Vec::new()));
-        }
-        Err(err) => {
-            return Err(err).wrap_err_with(|| {
+        fs::read_dir(&dir)
+            .wrap_err_with(|| {
                 format!(
-                    "failed to inspect conflict decision directory {}",
+                    "failed to read conflict decision directory {}",
                     dir.display()
                 )
-            });
-        }
-    }
-
-    let mut paths = fs::read_dir(&dir)
-        .wrap_err_with(|| {
-            format!(
-                "failed to read conflict decision directory {}",
-                dir.display()
-            )
-        })?
-        .map(|entry| entry.map(|entry| entry.path()))
-        .collect::<io::Result<Vec<_>>>()?;
+            })?
+            .map(|entry| entry.map(|entry| entry.path()))
+            .collect::<io::Result<Vec<_>>>()?
+    };
     paths.sort();
 
     let mut acceptances = BTreeMap::new();
@@ -571,11 +575,25 @@ fn load_acceptances(
             continue;
         }
         let result = (|| {
-            let metadata = fs::symlink_metadata(&path)?;
-            if metadata.file_type().is_symlink() || !metadata.is_file() {
-                return Err(eyre!("conflict decision must be a regular file"));
-            }
-            let raw = fs::read_to_string(&path)?;
+            let raw = match transaction::transaction_path_entry(&path)? {
+                transaction::TransactionPathEntry::Live => {
+                    let metadata = fs::symlink_metadata(&path)?;
+                    if metadata.file_type().is_symlink() || !metadata.is_file() {
+                        return Err(eyre!("conflict decision must be a regular file"));
+                    }
+                    fs::read_to_string(&path)?
+                }
+                transaction::TransactionPathEntry::Regular { bytes, .. } => {
+                    String::from_utf8(bytes).wrap_err("conflict decision is not valid UTF-8")?
+                }
+                transaction::TransactionPathEntry::Absent => {
+                    return Err(eyre!("conflict decision disappeared"));
+                }
+                transaction::TransactionPathEntry::Symlink { .. }
+                | transaction::TransactionPathEntry::Directory => {
+                    return Err(eyre!("conflict decision must be a regular file"));
+                }
+            };
             let (id, acceptance) = parse_acceptance(&path, &raw)?;
             if acceptances.insert(id.clone(), acceptance).is_some() {
                 return Err(eyre!("duplicate conflict decision for {id}"));
@@ -673,6 +691,18 @@ fn acceptance_path(workspace: &Workspace, conflict_id: &str) -> Result<PathBuf> 
 }
 
 fn ensure_regular_decision_path(path: &Path) -> Result<()> {
+    match transaction::transaction_path_entry(path)? {
+        transaction::TransactionPathEntry::Live => {}
+        transaction::TransactionPathEntry::Regular { .. }
+        | transaction::TransactionPathEntry::Absent => return Ok(()),
+        transaction::TransactionPathEntry::Symlink { .. }
+        | transaction::TransactionPathEntry::Directory => {
+            return Err(eyre!(
+                "conflict decision path {} must be a regular file",
+                path.display()
+            ));
+        }
+    }
     match fs::symlink_metadata(path) {
         Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_file() => Err(eyre!(
             "conflict decision path {} must be a regular file",
@@ -1305,13 +1335,27 @@ fn validate_resolution_source(workspace: &Workspace, memory_id: &str) -> Result<
         )
     })?;
     memory::ensure_mutable_memory_path(path)?;
-    let metadata = fs::symlink_metadata(path)
-        .wrap_err_with(|| format!("failed to inspect conflict source {}", path.display()))?;
-    if !metadata.is_file() {
-        return Err(eyre!(
-            "conflict source path {} must be a regular file",
-            path.display()
-        ));
+    match transaction::transaction_path_entry(path)? {
+        transaction::TransactionPathEntry::Live => {
+            let metadata = fs::symlink_metadata(path).wrap_err_with(|| {
+                format!("failed to inspect conflict source {}", path.display())
+            })?;
+            if !metadata.is_file() {
+                return Err(eyre!(
+                    "conflict source path {} must be a regular file",
+                    path.display()
+                ));
+            }
+        }
+        transaction::TransactionPathEntry::Regular { .. } => {}
+        transaction::TransactionPathEntry::Absent
+        | transaction::TransactionPathEntry::Symlink { .. }
+        | transaction::TransactionPathEntry::Directory => {
+            return Err(eyre!(
+                "conflict source path {} must be a regular file",
+                path.display()
+            ));
+        }
     }
     Ok(source)
 }

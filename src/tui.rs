@@ -446,7 +446,7 @@ impl ConfigApp {
             &workspace,
             "rem: initialize vault",
             crate::transaction::TransactionOptions::default(),
-            || workspace.init(),
+            || crate::policy::write_default_policies(&workspace),
         ) {
             Ok(_) => {
                 self.message = format!(

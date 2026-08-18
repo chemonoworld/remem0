@@ -2,7 +2,7 @@ use std::{fs, io};
 
 use color_eyre::eyre::{Result, WrapErr, eyre};
 
-use crate::workspace::Workspace;
+use crate::{transaction, workspace::Workspace};
 
 pub fn write_default_policies(workspace: &Workspace) -> Result<()> {
     write_if_missing(
@@ -70,6 +70,24 @@ reusable procedure, or fact referenced by multiple sessions.
 
 fn write_if_missing(workspace: &Workspace, name: &str, content: &str) -> Result<()> {
     let path = workspace.policies_dir().join(name);
+    match transaction::transaction_path_entry(&path)? {
+        transaction::TransactionPathEntry::Live => {}
+        transaction::TransactionPathEntry::Regular { .. } => return Ok(()),
+        transaction::TransactionPathEntry::Absent => {
+            let content = content.trim_start();
+            return transaction::create_owned_regular(&path, content.as_bytes())
+                .wrap_err_with(|| format!("failed to write {}", path.display()));
+        }
+        transaction::TransactionPathEntry::Symlink { .. } => {
+            return Err(eyre!(
+                "refusing to use symlinked policy file {}",
+                path.display()
+            ));
+        }
+        transaction::TransactionPathEntry::Directory => {
+            return Err(eyre!("policy path {} must be a file", path.display()));
+        }
+    }
     match fs::symlink_metadata(&path) {
         Ok(metadata) if metadata.file_type().is_symlink() => {
             return Err(eyre!(
@@ -86,6 +104,7 @@ fn write_if_missing(workspace: &Workspace, name: &str, content: &str) -> Result<
             return Err(err).wrap_err_with(|| format!("failed to inspect {}", path.display()));
         }
     }
-    fs::write(&path, content.trim_start())
+    let content = content.trim_start();
+    transaction::create_owned_regular(&path, content.as_bytes())
         .wrap_err_with(|| format!("failed to write {}", path.display()))
 }

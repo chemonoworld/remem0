@@ -201,12 +201,16 @@ fn expect_is_available() -> bool {
         .is_ok_and(|output| output.status.success())
 }
 
+fn require_expect() {
+    assert!(
+        expect_is_available(),
+        "Configure TUI tests require `expect`; install it instead of silently skipping PTY coverage"
+    );
+}
+
 #[test]
 fn configure_tui_first_run_persists_finder_and_picker_values() {
-    if !expect_is_available() {
-        eprintln!("skipping PTY test because expect is not installed");
-        return;
-    }
+    require_expect();
 
     let project = TempTuiProject::new("first-run");
     let target = project.home.join("outside-work/alpha/finder-jk-target");
@@ -243,10 +247,7 @@ fn configure_tui_first_run_persists_finder_and_picker_values() {
 
 #[test]
 fn configure_tui_saves_a_fresh_uninitialized_root() {
-    if !expect_is_available() {
-        eprintln!("skipping PTY test because expect is not installed");
-        return;
-    }
+    require_expect();
 
     let project = TempTuiProject::new("fresh-save");
     let output = project.run_expect(
@@ -282,10 +283,7 @@ expect eof
 
 #[test]
 fn automatic_color_is_enabled_for_a_real_tty() {
-    if !expect_is_available() {
-        eprintln!("skipping PTY test because expect is not installed");
-        return;
-    }
+    require_expect();
 
     let project = TempTuiProject::new("color-auto");
     let colored = project.run_expect(
@@ -321,10 +319,7 @@ expect eof
 
 #[test]
 fn list_shows_aligned_column_headers_only_for_a_terminal() {
-    if !expect_is_available() {
-        eprintln!("skipping PTY test because expect is not installed");
-        return;
-    }
+    require_expect();
 
     let project = TempTuiProject::new("list-headers");
     project.create_list_fixture();
@@ -368,10 +363,7 @@ expect eof
 
 #[test]
 fn conflict_list_shows_aligned_headers_for_a_terminal() {
-    if !expect_is_available() {
-        eprintln!("skipping PTY test because expect is not installed");
-        return;
-    }
+    require_expect();
 
     let project = TempTuiProject::new("conflict-list-headers");
     project.create_conflict_list_fixture();
