@@ -1,7 +1,8 @@
 # rem CLI TODO
 
 The human-decided conflict-batch baseline was implemented locally on
-2026-08-05. This file lists only genuine remaining work, in priority order.
+2026-08-05, and its human-owned approval anchor was completed on 2026-08-18.
+This file lists only genuine remaining work, in priority order.
 
 ## Implemented baseline
 
@@ -33,25 +34,23 @@ The human-decided conflict-batch baseline was implemented locally on
   transaction commit. Mutation, index, archive, ledger, commit, and post-commit
   topology failpoints have regression coverage. The pre-hook staged tree is
   pinned and must equal the committed tree.
+- Transactions derive every mutation, semantic index, and Git tree from an
+  immutable Prepared baseline plus durable REM-owned post-images. Concurrent
+  non-REM divergence is never absorbed into a commit or silently overwritten:
+  exact baseline/REM/external states are preserved in a recovery conflict, and
+  displaced inodes remain named in excluded retained-quarantine evidence across
+  repeated recovery.
 - Hard delete, critical direct mutation, external restore, and external critical
   commit changes use separate exact target-bound approvals.
-
-## P0 - Add a human-owned approval trust anchor
-
-The current terminal gate proves that each review item received explicit PTY
-input; it cannot prove that a human, rather than automation controlling a PTY,
-provided that input. If cryptographic human attribution is required, bind the
-review session and final digest to a capability outside the LLM's reach, such
-as an OS confirmation UI, hardware-backed key, or external approval service.
-Do not treat `--reviewer`, `--approver`, or TTY presence as authentication.
-
-## P0 - Preserve non-rem concurrent writer data
-
-The transaction lock serializes cooperating `rem` processes, but editors and
-sync tools do not honor it. Track the transaction-owned write set plus baseline
-and post-mutation hashes. If rollback encounters a third-party divergence,
-preserve both byte streams in an explicit recovery conflict; never silently
-overwrite the external writer or absorb unvalidated bytes into the commit.
+- Conflict review, direct accept/resolve, and final batch apply require a fresh
+  OpenSSH FIDO2 security-key proof with user presence and verification. Proofs
+  bind the vault, append-only trust epoch, action, exact batch/decision subject,
+  nonce, and issued time; display labels and TTY presence are not authority.
+- Tracked content-addressed approval records, jointly authorized key rotation,
+  reachable-Git stickiness, exact ledger-proof links, and historical-key proof
+  freezes fail closed on rollback, key swap, orphan proof, downgrade, replay,
+  or late use of an old key. Applied v2 batches are accepted only through the
+  immutable allowlist signed during the trusted enrollment ceremony.
 
 ## P1 - Make overlapping queues processable
 

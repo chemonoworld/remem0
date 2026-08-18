@@ -1,3 +1,5 @@
+mod approval;
+mod approval_ledger;
 mod cli;
 mod config;
 mod conflict;
@@ -22,13 +24,18 @@ mod workspace;
 use std::{
     collections::{BTreeMap, BTreeSet},
     env, fs,
-    io::{self, IsTerminal, Write},
-    path::Path,
+    io::{self, IsTerminal, Read, Write},
+    path::{Path, PathBuf},
     process::Command as ProcessCommand,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+#[cfg(unix)]
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+
 use cli::{
-    Cli, Command, ConfigCommand, ConfigKey, ConflictBatchCommand, ConflictCommand, ProfileCommand,
+    ApprovalCommand, Cli, Command, ConfigCommand, ConfigKey, ConflictBatchCommand, ConflictCommand,
+    ProfileCommand,
 };
 use color_eyre::eyre::{Result, WrapErr, eyre};
 use config::{AppConfig, ConfigStore, ProfileConfig, StorageMode, normalize_root};
@@ -54,6 +61,7 @@ fn run() -> Result<()> {
         Command::Configure => tui::run(store),
         Command::Init(args) => run_init(store, args),
         Command::Profile { command } => run_profile_command(store, command),
+        Command::Approval { command } => run_approval_command(&store, command),
         Command::Add(args) => {
             let workspace = active_workspace(&store)?;
             validate_mutation_workspace(&workspace)?;
@@ -66,81 +74,108 @@ fn run() -> Result<()> {
             let source_id = args.source_id;
             let agent = args.agent;
             let session = args.session;
-            if let Some(source_id) = &source_id {
-                let matches =
-                    memory::find_memories_by_source_identity(&workspace, &source, source_id)?;
-                match matches.len() {
-                    0 => {}
-                    1 => {
-                        let existing = &matches[0];
-                        if existing.metadata.status != memory::MemoryStatus::Active {
-                            return Err(eyre!(
-                                "source identity {:?}/{} belongs to {} memory {}; use an explicit action instead of add",
-                                source,
-                                source_id,
-                                existing.metadata.status,
-                                existing.metadata.id
-                            ));
-                        }
-                        if memory::bodies_match(&existing.body, &body) {
-                            output::line(format!(
-                                "{} {} {}",
-                                output::paint("no-op", Tone::Warning),
-                                output::paint(&existing.metadata.id, Tone::Id),
-                                output::key_value("reason", "source-identity", Tone::Muted)
-                            ));
-                            return Ok(());
-                        }
-                        return Err(eyre!(
-                            "source identity {:?}/{} already belongs to memory {}; run `rem update {}` to change it",
-                            source,
-                            source_id,
-                            existing.metadata.id,
-                            existing.metadata.id
-                        ));
-                    }
-                    count => {
-                        return Err(eyre!(
-                            "source identity {:?}/{} matches {count} memories; resolve duplicate source_id values before adding",
-                            source,
-                            source_id
-                        ));
-                    }
-                }
-            }
+            let critical_approval = args.tx.approve_critical.clone();
+            let prepared_source_name = source.clone();
+            let prepared_source_id = source_id.clone();
+            let prepared_body = body.clone();
             let input = CreateMemoryInput::new(memory_type, scope, kind, body)
                 .tags(tags)
                 .source(Some(source))
                 .source_id(source_id)
                 .agent(agent)
                 .session(session);
-            let (memory, _) = transaction::run_mutation_with_message(
+            let ((memory, created), _) = transaction::run_mutation_with_message_prepared(
                 &workspace,
                 transaction_options(
                     args.tx,
                     "add",
                     &workspace.root().display().to_string(),
-                    None,
+                    false,
                 )?,
                 || {
-                    workspace.init()?;
+                    authorize_prepared_non_target_mutation(
+                        &workspace,
+                        critical_approval.as_deref(),
+                    )?;
+                    let existing = match prepared_source_id.as_deref() {
+                        Some(source_id) => {
+                            let matches = memory::find_prepared_memories_by_source_identity(
+                                &workspace,
+                                &prepared_source_name,
+                                source_id,
+                            )?;
+                            match matches.as_slice() {
+                                [] => None,
+                                [existing]
+                                    if existing.metadata.status != memory::MemoryStatus::Active =>
+                                {
+                                    return Err(eyre!(
+                                        "source identity {:?}/{} belongs to {} memory {}; use an explicit action instead of add",
+                                        prepared_source_name,
+                                        source_id,
+                                        existing.metadata.status,
+                                        existing.metadata.id
+                                    ));
+                                }
+                                [existing]
+                                    if memory::bodies_match(&existing.body, &prepared_body) =>
+                                {
+                                    Some(existing.clone())
+                                }
+                                [existing] => {
+                                    return Err(eyre!(
+                                        "source identity {:?}/{} already belongs to memory {}; run `rem update {}` to change it",
+                                        prepared_source_name,
+                                        source_id,
+                                        existing.metadata.id,
+                                        existing.metadata.id
+                                    ));
+                                }
+                                matches => {
+                                    return Err(eyre!(
+                                        "source identity {:?}/{} matches {} memories; resolve duplicate source_id values before adding",
+                                        prepared_source_name,
+                                        source_id,
+                                        matches.len()
+                                    ));
+                                }
+                            }
+                        }
+                        None => None,
+                    };
+                    Ok(existing)
+                },
+                |existing| {
+                    if let Some(existing) = existing {
+                        return Ok(((existing, false), "rem: add source no-op".to_string()));
+                    }
+                    policy::write_default_policies(&workspace)?;
                     let memory = memory::create_memory(&workspace, input)?;
                     Ok((
-                        memory.clone(),
+                        (memory.clone(), true),
                         format!("rem: add {memory_type} memory {}", memory.metadata.id),
                     ))
                 },
             )?;
             let memory_type = memory.metadata.memory_type.to_string();
-            output::line(output::action(
-                "added",
-                format!(
-                    "{} {}",
-                    output::paint(&memory_type, output::memory_type_tone(&memory_type)),
-                    output::paint(&memory.metadata.id, Tone::Id)
-                ),
-                Tone::Success,
-            ));
+            if created {
+                output::line(output::action(
+                    "added",
+                    format!(
+                        "{} {}",
+                        output::paint(&memory_type, output::memory_type_tone(&memory_type)),
+                        output::paint(&memory.metadata.id, Tone::Id)
+                    ),
+                    Tone::Success,
+                ));
+            } else {
+                output::line(format!(
+                    "{} {} {}",
+                    output::paint("no-op", Tone::Warning),
+                    output::paint(&memory.metadata.id, Tone::Id),
+                    output::key_value("reason", "source-identity", Tone::Muted)
+                ));
+            }
             Ok(())
         }
         Command::List(args) => {
@@ -210,20 +245,41 @@ fn run() -> Result<()> {
             let existing = memory::find_memory(&workspace, &args.id, true)?;
             memory::ensure_active_memory(&existing, "edited")?;
             let id = existing.metadata.id.clone();
-            let options = transaction_options(args.tx, "edit", &id, Some(&existing))?;
-            let (path, _) = transaction::run_mutation_with_message(&workspace, options, || {
-                let memory = memory::find_memory(&workspace, &id, true)?;
-                memory::ensure_active_memory(&memory, "edited")?;
-                let path = memory
-                    .path
-                    .ok_or_else(|| eyre!("memory has no filesystem path"))?;
-                memory::ensure_mutable_memory_path(&path)?;
-                let status = run_editor(&editor, &path)?;
-                if !status.success() {
-                    return Err(eyre!("editor exited with status {status}"));
-                }
-                Ok((path, format!("rem: update memory {id}")))
-            })?;
+            let critical_approval = args.tx.approve_critical.clone();
+            let options = transaction_options(args.tx, "edit", &id, true)?;
+            let (path, _) = transaction::run_mutation_with_message_prepared(
+                &workspace,
+                options,
+                || {
+                    let memory = memory::find_prepared_memory(&workspace, &id, true)?;
+                    memory::ensure_active_memory(&memory, "edited")?;
+                    authorize_prepared_memory_mutation(
+                        &workspace,
+                        &memory,
+                        "edit",
+                        &id,
+                        critical_approval.as_deref(),
+                        false,
+                        None,
+                    )?;
+                    let path = memory
+                        .path
+                        .as_deref()
+                        .ok_or_else(|| eyre!("memory has no filesystem path"))?;
+                    let original = transaction::read_prepared_baseline_regular(path)?;
+                    Ok((memory, original))
+                },
+                |(memory, original)| {
+                    let path = memory
+                        .path
+                        .ok_or_else(|| eyre!("memory has no filesystem path"))?;
+                    memory::ensure_mutable_memory_path(&path)?;
+                    let edited =
+                        run_editor_on_temporary_copy(&editor, &original, workspace.root())?;
+                    transaction::write_owned_regular(&path, &edited)?;
+                    Ok((path, format!("rem: update memory {id}")))
+                },
+            )?;
             output::line(output::action(
                 "edited",
                 output::paint(path.display(), Tone::Path),
@@ -238,30 +294,52 @@ fn run() -> Result<()> {
             let id = args.id;
             let existing = memory::find_memory(&workspace, &id, false)?;
             memory::ensure_active_memory(&existing, "updated")?;
-            if memory::bodies_match(&existing.body, &body) {
+            let critical_approval = args.tx.approve_critical.clone();
+            let options = transaction_options(args.tx, "update", &existing.metadata.id, true)?;
+            let id = existing.metadata.id;
+            let ((memory, changed), _) = transaction::run_mutation_with_message_prepared(
+                &workspace,
+                options,
+                || {
+                    let memory = memory::find_prepared_memory(&workspace, &id, false)?;
+                    memory::ensure_active_memory(&memory, "updated")?;
+                    authorize_prepared_memory_mutation(
+                        &workspace,
+                        &memory,
+                        "update",
+                        &id,
+                        critical_approval.as_deref(),
+                        false,
+                        None,
+                    )?;
+                    Ok(memory)
+                },
+                |current| {
+                    memory::ensure_active_memory(&current, "updated")?;
+                    if memory::bodies_match(&current.body, &body) {
+                        return Ok(((current, false), format!("rem: update memory {id}")));
+                    }
+                    let memory = memory::update_prepared_memory(&workspace, current, body, false)?;
+                    Ok((
+                        (memory.clone(), true),
+                        format!("rem: update memory {}", memory.metadata.id),
+                    ))
+                },
+            )?;
+            if changed {
+                output::line(output::action(
+                    "updated",
+                    output::paint(&memory.metadata.id, Tone::Id),
+                    Tone::Success,
+                ));
+            } else {
                 output::line(format!(
                     "{} {} {}",
                     output::paint("no-op", Tone::Warning),
-                    output::paint(&existing.metadata.id, Tone::Id),
+                    output::paint(&memory.metadata.id, Tone::Id),
                     output::key_value("reason", "unchanged-body", Tone::Muted)
                 ));
-                return Ok(());
             }
-            let options =
-                transaction_options(args.tx, "update", &existing.metadata.id, Some(&existing))?;
-            let id = existing.metadata.id;
-            let (memory, _) = transaction::run_mutation_with_message(&workspace, options, || {
-                let memory = memory::update_memory(&workspace, &id, body, false)?;
-                Ok((
-                    memory.clone(),
-                    format!("rem: update memory {}", memory.metadata.id),
-                ))
-            })?;
-            output::line(output::action(
-                "updated",
-                output::paint(&memory.metadata.id, Tone::Id),
-                Tone::Success,
-            ));
             Ok(())
         }
         Command::Append(args) => run_append(&store, args),
@@ -272,6 +350,8 @@ fn run() -> Result<()> {
             let target = memory::find_memory(&workspace, &args.id, true)?;
             let id = target.metadata.id.clone();
             let hard = args.hard;
+            let critical_approval = args.tx.approve_critical.clone();
+            let hard_delete_approval = args.approve_hard_delete.clone();
             if hard {
                 if args.approve_hard_delete.as_deref() != Some(id.as_str()) {
                     return Err(eyre!(
@@ -283,17 +363,41 @@ fn run() -> Result<()> {
                         "hard delete cannot be combined with --restore-external"
                     ));
                 }
-                conflict_batch::ensure_not_protected(&workspace, &id)?;
             }
-            let options = transaction_options(args.tx, "delete", &id, Some(&target))?;
-            let (memory, _) = transaction::run_mutation_with_message(&workspace, options, || {
-                let memory = memory::delete_memory(&workspace, &id, hard)?;
-                let verb = if hard { "delete" } else { "archive" };
-                Ok((
-                    memory.clone(),
-                    format!("rem: {verb} memory {}", memory.metadata.id),
-                ))
-            })?;
+            let options = transaction_options(args.tx, "delete", &id, true)?;
+            let (memory, _) = transaction::run_mutation_with_message_prepared(
+                &workspace,
+                options,
+                || {
+                    let memory = memory::find_prepared_memory(&workspace, &id, true)?;
+                    authorize_prepared_memory_mutation(
+                        &workspace,
+                        &memory,
+                        "delete",
+                        &id,
+                        critical_approval.as_deref(),
+                        hard,
+                        hard_delete_approval.as_deref(),
+                    )?;
+                    if hard {
+                        let prepared_head = transaction::prepared_head_before()?;
+                        conflict_batch::ensure_not_protected_prepared(
+                            &workspace,
+                            prepared_head.as_deref(),
+                            &id,
+                        )?;
+                    }
+                    Ok(memory)
+                },
+                |memory| {
+                    let memory = memory::delete_prepared_memory(&workspace, memory, hard)?;
+                    let verb = if hard { "delete" } else { "archive" };
+                    Ok((
+                        memory.clone(),
+                        format!("rem: {verb} memory {}", memory.metadata.id),
+                    ))
+                },
+            )?;
             if hard {
                 output::line(output::action(
                     "deleted",
@@ -315,15 +419,35 @@ fn run() -> Result<()> {
             let existing = memory::find_memory(&workspace, &args.id, false)?;
             memory::ensure_active_memory(&existing, "promoted")?;
             let id = existing.metadata.id.clone();
-            let options = transaction_options(args.tx, "promote", &id, Some(&existing))?;
-            let (memory, _) = transaction::run_mutation_with_message(&workspace, options, || {
-                let memory = memory::promote_memory(&workspace, &id, body_override)?;
-                let from = memory.metadata.promoted_from.clone().unwrap_or(id.clone());
-                Ok((
-                    memory.clone(),
-                    format!("rem: promote memory {from} to {}", memory.metadata.id),
-                ))
-            })?;
+            let critical_approval = args.tx.approve_critical.clone();
+            let options = transaction_options(args.tx, "promote", &id, true)?;
+            let (memory, _) = transaction::run_mutation_with_message_prepared(
+                &workspace,
+                options,
+                || {
+                    let memory = memory::find_prepared_memory(&workspace, &id, false)?;
+                    memory::ensure_active_memory(&memory, "promoted")?;
+                    authorize_prepared_memory_mutation(
+                        &workspace,
+                        &memory,
+                        "promote",
+                        &id,
+                        critical_approval.as_deref(),
+                        false,
+                        None,
+                    )?;
+                    Ok(memory)
+                },
+                |source| {
+                    let memory =
+                        memory::promote_prepared_memory(&workspace, source, body_override)?;
+                    let from = memory.metadata.promoted_from.clone().unwrap_or(id.clone());
+                    Ok((
+                        memory.clone(),
+                        format!("rem: promote memory {from} to {}", memory.metadata.id),
+                    ))
+                },
+            )?;
             output::line(output::action(
                 "promoted",
                 output::paint(&memory.metadata.id, Tone::Id),
@@ -569,16 +693,20 @@ fn run_init(store: ConfigStore, args: cli::InitArgs) -> Result<()> {
         storage,
     };
     let workspace = Workspace::new(&profile);
-    transaction::run_mutation(
+    let critical_approval = args.tx.approve_critical.clone();
+    transaction::run_mutation_with_message_authorized(
         &workspace,
-        "rem: initialize vault",
         transaction_options(
             args.tx,
             "init",
             &workspace.root().display().to_string(),
-            None,
+            false,
         )?,
-        || workspace.init(),
+        || authorize_prepared_non_target_mutation(&workspace, critical_approval.as_deref()),
+        || {
+            policy::write_default_policies(&workspace)?;
+            Ok(((), "rem: initialize vault".to_string()))
+        },
     )?;
 
     config.upsert_profile(profile.clone());
@@ -690,7 +818,10 @@ fn run_conflict_command(store: &ConfigStore, command: ConflictCommand) -> Result
         }
         ConflictCommand::Batch { command } => run_conflict_batch_command(&workspace, command),
         ConflictCommand::History(args) => {
-            let entries = conflict_batch::history(&workspace, args.id.as_deref())?;
+            let entries = transaction::with_consistent_read(&workspace, || {
+                approval_ledger::load_validated(&workspace)?;
+                conflict_batch::history(&workspace, args.id.as_deref())
+            })?;
             for entry in entries {
                 output::line(output::row([
                     (entry.conflict_id, Tone::Id),
@@ -727,6 +858,28 @@ fn run_conflict_command(store: &ConfigStore, command: ConflictCommand) -> Result
                         entry.occurred_at.unwrap_or_else(|| "-".to_string()),
                         Tone::Muted,
                     ),
+                    (entry.approval_status.label().to_string(), Tone::Kind),
+                    (
+                        entry.approval_id.unwrap_or_else(|| "-".to_string()),
+                        Tone::Id,
+                    ),
+                    (
+                        entry.approval_action.unwrap_or_else(|| "-".to_string()),
+                        Tone::Kind,
+                    ),
+                    (
+                        entry
+                            .approval_subject_digest
+                            .unwrap_or_else(|| "-".to_string()),
+                        Tone::Id,
+                    ),
+                    (
+                        entry
+                            .ledger_version
+                            .map(|version| format!("v{version}"))
+                            .unwrap_or_else(|| "-".to_string()),
+                        Tone::Number,
+                    ),
                     (entry.path, Tone::Path),
                 ]));
             }
@@ -747,7 +900,7 @@ fn run_conflict_batch_command(workspace: &Workspace, command: ConflictBatchComma
                 workspace,
                 conflict_batch_transaction_options(),
                 || {
-                    let conflicts = refreshed_conflicts(workspace, false, "batch-create")?;
+                    let conflicts = refreshed_prepared_conflicts(workspace, false, "batch-create")?;
                     let (batch, changed) = conflict_batch::create_batch(workspace, &conflicts)?;
                     let message = format!("rem: create conflict batch {}", batch.id);
                     Ok(((batch, changed), message))
@@ -769,7 +922,8 @@ fn run_conflict_batch_command(workspace: &Workspace, command: ConflictBatchComma
                 workspace,
                 conflict_batch_transaction_options(),
                 || {
-                    let conflicts = refreshed_conflicts(workspace, false, "batch-recommend")?;
+                    let conflicts =
+                        refreshed_prepared_conflicts(workspace, false, "batch-recommend")?;
                     reject_stale_batch(workspace, &batch_id, &conflicts)?;
                     let count =
                         conflict_batch::import_recommendations(workspace, &batch_id, &manifest)?;
@@ -790,12 +944,18 @@ fn run_conflict_batch_command(workspace: &Workspace, command: ConflictBatchComma
         }
         ConflictBatchCommand::Review(args) => run_conflict_batch_review(workspace, args),
         ConflictBatchCommand::Status(args) => {
+            transaction::with_consistent_read(workspace, || {
+                approval_ledger::load_validated(workspace).map(|_| ())
+            })?;
             let conflicts = refreshed_conflicts(workspace, false, "batch-status")?;
             let status = conflict_batch::inspect_batch(workspace, &args.batch_id, &conflicts)?;
             print_batch_status(&status);
             Ok(())
         }
         ConflictBatchCommand::Plan(args) => {
+            transaction::with_consistent_read(workspace, || {
+                approval_ledger::load_validated(workspace).map(|_| ())
+            })?;
             let conflicts = refreshed_conflicts(workspace, false, "batch-plan")?;
             let plan = conflict_batch::plan_batch(workspace, &args.batch_id, &conflicts)?;
             output::line(output::colon_value("batch_id", &plan.batch.id, Tone::Id));
@@ -851,11 +1011,21 @@ fn run_conflict_batch_review(
     args: cli::ConflictBatchReviewArgs,
 ) -> Result<()> {
     require_human_terminal("conflict batch review")?;
+    transaction::with_consistent_read(workspace, || {
+        approval_ledger::require_validated(workspace).map(|_| ())
+    })?;
+    let cli::ConflictBatchReviewArgs {
+        batch_id,
+        reviewer,
+        revisit,
+        signing,
+    } = args;
     let conflicts = refreshed_conflicts(workspace, false, "batch-review-prompt")?;
-    reject_stale_batch(workspace, &args.batch_id, &conflicts)?;
-    let batch = conflict_batch::load_batch(workspace, &args.batch_id)?;
+    reject_stale_batch(workspace, &batch_id, &conflicts)?;
+    let batch = conflict_batch::load_batch(workspace, &batch_id)?;
     let mut items = conflict_batch::load_batch_items(workspace, &batch)?;
-    let revisit_ids = resolve_batch_revisit_ids(&items, &args.revisit)?;
+    let subject_items = items.clone();
+    let revisit_ids = resolve_batch_revisit_ids(&items, &revisit)?;
     items.sort_by(|left, right| {
         left.review_risk()
             .priority()
@@ -870,6 +1040,7 @@ fn run_conflict_batch_review(
     for item in items {
         let revisiting = item.decision.is_some();
         if let Some(decision) = item.decision
+            && item.approval_status() == conflict_batch::ApprovalAnchorStatus::Anchored
             && !revisit_ids.contains(&item.conflict_id)
         {
             output::line(format!(
@@ -962,16 +1133,76 @@ fn run_conflict_batch_review(
         }
     }
 
-    let reviewer = args.reviewer;
-    let batch_id = args.batch_id;
-    let ((count, batch_id), outcome) = transaction::run_mutation_with_message(
+    if decisions.is_empty() {
+        output::line(format!(
+            "{} {} {}",
+            output::paint("no-op", Tone::Warning),
+            output::paint(&batch_id, Tone::Id),
+            output::key_value("decisions", 0, Tone::Number)
+        ));
+        return Ok(());
+    }
+
+    let subject_digest = conflict_batch::review_approval_subject_digest(
+        &batch,
+        &subject_items,
+        &decisions,
+        "batch-review",
+        &reviewer,
+    )?;
+    let trust = transaction::with_consistent_read(workspace, || {
+        approval_ledger::require_validated(workspace)
+    })?;
+    let challenge =
+        approval::ApprovalChallenge::review(&trust.binding()?, batch_id.clone(), subject_digest)?;
+    let pending = acquire_operation_approval(
+        workspace,
+        &signing,
+        &trust,
+        challenge,
+        approval::ProofKind::ConflictReview,
+    )?;
+    let decided_at = pending.challenge.issued_at;
+    let proof_id = pending.proof_id.clone();
+    let ((count, batch_id), outcome) = transaction::run_mutation_with_message_prepared(
         workspace,
         conflict_batch_transaction_options(),
         || {
-            let conflicts = refreshed_conflicts(workspace, false, "batch-review-save")?;
+            let conflicts = refreshed_prepared_conflicts(workspace, false, "batch-review-save")?;
             reject_stale_batch(workspace, &batch_id, &conflicts)?;
-            let count =
-                conflict_batch::save_human_decisions(workspace, &batch_id, &reviewer, &decisions)?;
+            let locked_batch = conflict_batch::load_batch(workspace, &batch_id)?;
+            let locked_items = conflict_batch::load_batch_items(workspace, &locked_batch)?;
+            let locked_digest = conflict_batch::review_approval_subject_digest(
+                &locked_batch,
+                &locked_items,
+                &decisions,
+                "batch-review",
+                &reviewer,
+            )?;
+            validate_operation_approval_locked(
+                workspace,
+                &pending,
+                approval::ProofKind::ConflictReview,
+                &batch_id,
+                locked_digest,
+            )?;
+            Ok(locked_digest)
+        },
+        |locked_digest| {
+            let written_proof = approval::write_proof(workspace.root(), &pending.proof)?;
+            if written_proof != proof_id {
+                return Err(eyre!("persisted approval proof id changed unexpectedly"));
+            }
+            let count = conflict_batch::save_human_decisions_anchored(
+                workspace,
+                &batch_id,
+                &reviewer,
+                &decisions,
+                &proof_id,
+                "batch-review",
+                locked_digest,
+                decided_at,
+            )?;
             Ok((
                 (count, batch_id.clone()),
                 format!("rem: review conflict batch {batch_id}"),
@@ -1032,6 +1263,7 @@ fn run_conflict_batch_apply(
         let batch_id = args.batch_id.clone();
         let approved_digest = args.approve.clone();
         let applied_id = transaction::with_consistent_read(workspace, || {
+            approval_ledger::load_validated(workspace)?;
             let existing = conflict_batch::load_batch(workspace, &batch_id)?;
             if existing.state != conflict_batch::BatchState::Applied {
                 return Err(eyre!(
@@ -1072,12 +1304,31 @@ fn run_conflict_batch_apply(
     let batch_id = args.batch_id;
     let approved_digest = args.approve;
     let approver = args.approver;
+    let trust = transaction::with_consistent_read(workspace, || {
+        approval_ledger::require_validated(workspace)
+    })?;
+    let approval_subject_digest =
+        conflict_batch::apply_approval_subject_digest(&preview, &approver)?;
+    let challenge = approval::ApprovalChallenge::apply(
+        &trust.binding()?,
+        batch_id.clone(),
+        approval_subject_digest,
+    )?;
+    let pending = acquire_operation_approval(
+        workspace,
+        &args.signing,
+        &trust,
+        challenge,
+        approval::ProofKind::ConflictApply,
+    )?;
+    let proof_id = pending.proof_id.clone();
+    let approved_at = pending.challenge.issued_at;
     let (((batch_id, digest), resolutions, kept_both), outcome) =
-        transaction::run_mutation_with_message_checked(
+        transaction::run_mutation_with_message_prepared_checked(
             workspace,
             conflict_batch_transaction_options(),
             || {
-                let current = refreshed_conflicts(workspace, false, "batch-apply-locked")?;
+                let current = refreshed_prepared_conflicts(workspace, false, "batch-apply-locked")?;
                 let plan = conflict_batch::plan_batch(workspace, &batch_id, &current)?;
                 if plan.digest != approved_digest {
                     return Err(eyre!(
@@ -1085,6 +1336,15 @@ fn run_conflict_batch_apply(
                         plan.batch.id
                     ));
                 }
+                let locked_subject_digest =
+                    conflict_batch::apply_approval_subject_digest(&plan, &approver)?;
+                validate_operation_approval_locked(
+                    workspace,
+                    &pending,
+                    approval::ProofKind::ConflictApply,
+                    &batch_id,
+                    locked_subject_digest,
+                )?;
 
                 for planned in &plan.items {
                     if planned.item.decision != Some(conflict_batch::ConflictDecision::KeepBoth) {
@@ -1102,6 +1362,9 @@ fn run_conflict_batch_apply(
                     }
                 }
 
+                Ok(plan)
+            },
+            |plan| {
                 let mut resolutions = Vec::new();
                 let mut kept_both = Vec::new();
                 for planned in &plan.items {
@@ -1136,7 +1399,18 @@ fn run_conflict_batch_apply(
                     }
                 }
                 transaction::crash_at_failpoint("before-ledger-write");
-                conflict_batch::mark_batch_applied(workspace, &plan, &approver)?;
+                let written_proof = approval::write_proof(workspace.root(), &pending.proof)?;
+                if written_proof != proof_id {
+                    return Err(eyre!("persisted approval proof id changed unexpectedly"));
+                }
+                conflict_batch::mark_batch_applied_anchored(
+                    workspace,
+                    &plan,
+                    &approver,
+                    &proof_id,
+                    approval_subject_digest,
+                    approved_at,
+                )?;
                 transaction::crash_at_failpoint("after-ledger-write");
                 let message = format!("rem: apply conflict batch {}", plan.batch.id);
                 Ok((
@@ -1176,6 +1450,26 @@ fn print_batch_status(status: &conflict_batch::BatchStatus) {
         status.digest.as_deref().unwrap_or("-"),
         Tone::Id,
     ));
+    output::line(output::colon_value(
+        "approval_status",
+        status.approval_status.label(),
+        Tone::Kind,
+    ));
+    output::line(output::colon_value(
+        "approval_id",
+        status.approval_id.as_deref().unwrap_or("-"),
+        Tone::Id,
+    ));
+    output::line(output::colon_value(
+        "approval_action",
+        status.approval_action.as_deref().unwrap_or("-"),
+        Tone::Kind,
+    ));
+    output::line(output::colon_value(
+        "approval_subject_digest",
+        status.approval_subject_digest.as_deref().unwrap_or("-"),
+        Tone::Id,
+    ));
     for item in &status.items {
         output::line(output::row([
             (item.conflict_id.clone(), Tone::Id),
@@ -1188,6 +1482,23 @@ fn print_batch_status(status: &conflict_batch::BatchStatus) {
                 Tone::Value,
             ),
             (item.evidence_hash.clone(), Tone::Id),
+            (item.approval_status.label().to_string(), Tone::Kind),
+            (
+                item.approval_id.clone().unwrap_or_else(|| "-".to_string()),
+                Tone::Id,
+            ),
+            (
+                item.approval_action
+                    .clone()
+                    .unwrap_or_else(|| "-".to_string()),
+                Tone::Kind,
+            ),
+            (
+                item.approval_subject_digest
+                    .clone()
+                    .unwrap_or_else(|| "-".to_string()),
+                Tone::Id,
+            ),
         ]));
     }
 }
@@ -1375,32 +1686,97 @@ fn run_conflict_accept(workspace: &Workspace, args: cli::ConflictAcceptArgs) -> 
     reject_legacy_conflict_mutation_flags(args.tx)?;
     let requested_id = args.id;
     let reason = args.reason;
-    let ((conflict_id, batch_id), outcome) = transaction::run_mutation_with_message(
+    let signing = args.signing;
+    let current = refreshed_conflict(workspace, &requested_id, "conflict-accept-preview")?;
+    let (batch, items, _) = single_conflict_batch_snapshot(workspace, &current)?;
+    let item = batch_item_for_conflict(&batch, &items, &current.id)?;
+    let decision = conflict_batch::HumanDecisionInput {
+        conflict_id: current.id.clone(),
+        expected_recommendation_revision: item.recommendation_revision,
+        expected_human_revision: item.human_revision,
+        decision: conflict_batch::ConflictDecision::KeepBoth,
+        keep: None,
+        effective_at: None,
+        reason: reason.clone(),
+    };
+    let actor = "human";
+    let subject_digest = conflict_batch::review_approval_subject_digest(
+        &batch,
+        &items,
+        std::slice::from_ref(&decision),
+        "accept",
+        actor,
+    )?;
+    let trust = transaction::with_consistent_read(workspace, || {
+        approval_ledger::require_validated(workspace)
+    })?;
+    let challenge =
+        approval::ApprovalChallenge::accept(&trust.binding()?, batch.id.clone(), subject_digest)?;
+    let pending = acquire_operation_approval(
+        workspace,
+        &signing,
+        &trust,
+        challenge,
+        approval::ProofKind::ConflictAccept,
+    )?;
+    let proof_id = pending.proof_id.clone();
+    let decided_at = pending.challenge.issued_at;
+    let ((conflict_id, batch_id), outcome) = transaction::run_mutation_with_message_prepared(
         workspace,
         conflict_batch_transaction_options(),
         || {
-            let current = refreshed_conflict(workspace, &requested_id)?;
-            let (batch, _) =
-                conflict_batch::create_batch(workspace, std::slice::from_ref(&current))?;
-            let item = conflict_batch::load_batch_items(workspace, &batch)?
-                .into_iter()
-                .find(|item| item.conflict_id == current.id)
-                .ok_or_else(|| {
-                    eyre!("conflict {} is missing from batch {}", current.id, batch.id)
-                })?;
-            conflict_batch::save_human_decisions(
+            let current = refreshed_prepared_conflict(workspace, &requested_id)?;
+            let (batch, items, existing) = single_conflict_batch_snapshot(workspace, &current)?;
+            let item = batch_item_for_conflict(&batch, &items, &current.id)?;
+            let decision = conflict_batch::HumanDecisionInput {
+                conflict_id: current.id.clone(),
+                expected_recommendation_revision: item.recommendation_revision,
+                expected_human_revision: item.human_revision,
+                decision: conflict_batch::ConflictDecision::KeepBoth,
+                keep: None,
+                effective_at: None,
+                reason: reason.clone(),
+            };
+            let locked_digest = conflict_batch::review_approval_subject_digest(
+                &batch,
+                &items,
+                std::slice::from_ref(&decision),
+                "accept",
+                actor,
+            )?;
+            validate_operation_approval_locked(
+                workspace,
+                &pending,
+                approval::ProofKind::ConflictAccept,
+                &batch.id,
+                locked_digest,
+            )?;
+            Ok((current, batch, decision, existing, locked_digest))
+        },
+        |(current, preview_batch, decision, existing, locked_digest)| {
+            let batch = if existing {
+                preview_batch
+            } else {
+                let (created, _) =
+                    conflict_batch::create_batch(workspace, std::slice::from_ref(&current))?;
+                if created.id != preview_batch.id {
+                    return Err(eyre!("conflict batch id changed during approved creation"));
+                }
+                created
+            };
+            let written_proof = approval::write_proof(workspace.root(), &pending.proof)?;
+            if written_proof != proof_id {
+                return Err(eyre!("persisted approval proof id changed unexpectedly"));
+            }
+            conflict_batch::save_human_decisions_anchored(
                 workspace,
                 &batch.id,
-                "human",
-                &[conflict_batch::HumanDecisionInput {
-                    conflict_id: current.id.clone(),
-                    expected_recommendation_revision: item.recommendation_revision,
-                    expected_human_revision: item.human_revision,
-                    decision: conflict_batch::ConflictDecision::KeepBoth,
-                    keep: None,
-                    effective_at: None,
-                    reason: reason.clone(),
-                }],
+                actor,
+                std::slice::from_ref(&decision),
+                &proof_id,
+                "accept",
+                locked_digest,
+                decided_at,
             )?;
             let message = format!("rem: stage keep-both conflict {}", current.id);
             Ok(((current.id, batch.id), message))
@@ -1428,49 +1804,113 @@ fn run_conflict_resolve(workspace: &Workspace, args: cli::ConflictResolveArgs) -
         .transpose()?;
     let conflict_id = args.id;
     let keep = args.keep;
-    let ((conflict_id, batch_id, decision), outcome) = transaction::run_mutation_with_message(
+    let signing = args.signing;
+    let current = refreshed_conflict(workspace, &conflict_id, "conflict-resolve-preview")?;
+    let (decision_kind, effective_at) = resolution_choice(&current, requested_expiration)?;
+    let (batch, items, _) = single_conflict_batch_snapshot(workspace, &current)?;
+    let item = batch_item_for_conflict(&batch, &items, &current.id)?;
+    let decision = conflict_batch::HumanDecisionInput {
+        conflict_id: current.id.clone(),
+        expected_recommendation_revision: item.recommendation_revision,
+        expected_human_revision: item.human_revision,
+        decision: decision_kind,
+        keep: Some(keep.clone()),
+        effective_at,
+        reason: None,
+    };
+    let actor = "human";
+    let subject_digest = conflict_batch::review_approval_subject_digest(
+        &batch,
+        &items,
+        std::slice::from_ref(&decision),
+        "resolve",
+        actor,
+    )?;
+    let trust = transaction::with_consistent_read(workspace, || {
+        approval_ledger::require_validated(workspace)
+    })?;
+    let challenge =
+        approval::ApprovalChallenge::resolve(&trust.binding()?, batch.id.clone(), subject_digest)?;
+    let pending = acquire_operation_approval(
         workspace,
-        conflict_batch_transaction_options(),
-        || {
-            let current = refreshed_conflict(workspace, &conflict_id)?;
-            let (decision, effective_at) = match current.kind {
-                conflict::ConflictKind::ExactActiveDuplicate => {
-                    if requested_expiration.is_some() {
-                        return Err(eyre!("--at only applies to exclusive-current conflicts"));
-                    }
-                    (conflict_batch::ConflictDecision::KeepMemory, None)
+        &signing,
+        &trust,
+        challenge,
+        approval::ProofKind::ConflictResolve,
+    )?;
+    let proof_id = pending.proof_id.clone();
+    let decided_at = pending.challenge.issued_at;
+    let ((conflict_id, batch_id, decision), outcome) =
+        transaction::run_mutation_with_message_prepared(
+            workspace,
+            conflict_batch_transaction_options(),
+            || {
+                let current = refreshed_prepared_conflict(workspace, &conflict_id)?;
+                let locked_choice = resolution_choice(&current, effective_at)?;
+                if locked_choice != (decision_kind, effective_at) {
+                    return Err(eyre!(
+                        "conflict resolution kind changed while waiting for approval; retry"
+                    ));
                 }
-                conflict::ConflictKind::ExclusiveCurrent => (
-                    conflict_batch::ConflictDecision::KeepFact,
-                    Some(requested_expiration.unwrap_or_else(semantic::now_unix_seconds)),
-                ),
-            };
-            let (batch, _) =
-                conflict_batch::create_batch(workspace, std::slice::from_ref(&current))?;
-            let item = conflict_batch::load_batch_items(workspace, &batch)?
-                .into_iter()
-                .find(|item| item.conflict_id == current.id)
-                .ok_or_else(|| {
-                    eyre!("conflict {} is missing from batch {}", current.id, batch.id)
-                })?;
-            conflict_batch::save_human_decisions(
-                workspace,
-                &batch.id,
-                "human",
-                &[conflict_batch::HumanDecisionInput {
+                let (batch, items, existing) = single_conflict_batch_snapshot(workspace, &current)?;
+                let item = batch_item_for_conflict(&batch, &items, &current.id)?;
+                let decision = conflict_batch::HumanDecisionInput {
                     conflict_id: current.id.clone(),
                     expected_recommendation_revision: item.recommendation_revision,
                     expected_human_revision: item.human_revision,
-                    decision,
+                    decision: decision_kind,
                     keep: Some(keep.clone()),
                     effective_at,
                     reason: None,
-                }],
-            )?;
-            let message = format!("rem: stage conflict {} decision {}", current.id, decision);
-            Ok(((current.id, batch.id, decision), message))
-        },
-    )?;
+                };
+                let locked_digest = conflict_batch::review_approval_subject_digest(
+                    &batch,
+                    &items,
+                    std::slice::from_ref(&decision),
+                    "resolve",
+                    actor,
+                )?;
+                validate_operation_approval_locked(
+                    workspace,
+                    &pending,
+                    approval::ProofKind::ConflictResolve,
+                    &batch.id,
+                    locked_digest,
+                )?;
+                Ok((current, batch, decision, existing, locked_digest))
+            },
+            |(current, preview_batch, decision_input, existing, locked_digest)| {
+                let batch = if existing {
+                    preview_batch
+                } else {
+                    let (created, _) =
+                        conflict_batch::create_batch(workspace, std::slice::from_ref(&current))?;
+                    if created.id != preview_batch.id {
+                        return Err(eyre!("conflict batch id changed during approved creation"));
+                    }
+                    created
+                };
+                let written_proof = approval::write_proof(workspace.root(), &pending.proof)?;
+                if written_proof != proof_id {
+                    return Err(eyre!("persisted approval proof id changed unexpectedly"));
+                }
+                conflict_batch::save_human_decisions_anchored(
+                    workspace,
+                    &batch.id,
+                    actor,
+                    std::slice::from_ref(&decision_input),
+                    &proof_id,
+                    "resolve",
+                    locked_digest,
+                    decided_at,
+                )?;
+                let message = format!(
+                    "rem: stage conflict {} decision {}",
+                    current.id, decision_input.decision
+                );
+                Ok(((current.id, batch.id, decision_input.decision), message))
+            },
+        )?;
 
     output::line(format!(
         "{} {} {} {}",
@@ -1482,6 +1922,80 @@ fn run_conflict_resolve(workspace: &Workspace, args: cli::ConflictResolveArgs) -
     output::line("not applied; review the digest and run `rem conflict batch apply`");
     print_commit(&outcome);
     Ok(())
+}
+
+fn refreshed_conflict(
+    workspace: &Workspace,
+    id_or_prefix: &str,
+    label: &str,
+) -> Result<conflict::Conflict> {
+    select_conflict(refreshed_conflicts(workspace, false, label)?, id_or_prefix)
+}
+
+fn select_conflict(
+    conflicts: Vec<conflict::Conflict>,
+    id_or_prefix: &str,
+) -> Result<conflict::Conflict> {
+    let mut matches = conflicts
+        .into_iter()
+        .filter(|conflict| conflict.id == id_or_prefix || conflict.id.starts_with(id_or_prefix))
+        .collect::<Vec<_>>();
+    matches.sort_by(|left, right| left.id.cmp(&right.id));
+    match matches.len() {
+        0 => Err(eyre!("no open semantic conflict matches {id_or_prefix:?}")),
+        1 => Ok(matches.remove(0)),
+        count => Err(eyre!(
+            "semantic conflict prefix {id_or_prefix:?} is ambiguous ({count} matches)"
+        )),
+    }
+}
+
+fn single_conflict_batch_snapshot(
+    workspace: &Workspace,
+    current: &conflict::Conflict,
+) -> Result<(
+    conflict_batch::ConflictBatch,
+    Vec<conflict_batch::ConflictBatchItem>,
+    bool,
+)> {
+    let conflicts = std::slice::from_ref(current);
+    if let Some((batch, items)) =
+        conflict_batch::load_existing_batch_for_conflicts(workspace, conflicts)?
+    {
+        Ok((batch, items, true))
+    } else {
+        let (batch, items) = conflict_batch::preview_batch(workspace, conflicts)?;
+        Ok((batch, items, false))
+    }
+}
+
+fn batch_item_for_conflict<'a>(
+    batch: &conflict_batch::ConflictBatch,
+    items: &'a [conflict_batch::ConflictBatchItem],
+    conflict_id: &str,
+) -> Result<&'a conflict_batch::ConflictBatchItem> {
+    items
+        .iter()
+        .find(|item| item.conflict_id == conflict_id)
+        .ok_or_else(|| eyre!("conflict {conflict_id} is missing from batch {}", batch.id))
+}
+
+fn resolution_choice(
+    current: &conflict::Conflict,
+    requested_expiration: Option<i64>,
+) -> Result<(conflict_batch::ConflictDecision, Option<i64>)> {
+    match current.kind {
+        conflict::ConflictKind::ExactActiveDuplicate => {
+            if requested_expiration.is_some() {
+                return Err(eyre!("--at only applies to exclusive-current conflicts"));
+            }
+            Ok((conflict_batch::ConflictDecision::KeepMemory, None))
+        }
+        conflict::ConflictKind::ExclusiveCurrent => Ok((
+            conflict_batch::ConflictDecision::KeepFact,
+            Some(requested_expiration.unwrap_or_else(semantic::now_unix_seconds)),
+        )),
+    }
 }
 
 fn reject_legacy_conflict_mutation_flags(args: cli::MutationArgs) -> Result<()> {
@@ -1507,40 +2021,29 @@ fn require_human_terminal(action: &str) -> Result<()> {
     Ok(())
 }
 
-fn refreshed_conflict(workspace: &Workspace, id_or_prefix: &str) -> Result<conflict::Conflict> {
-    let temp_path = index::temp_index_path(workspace, "conflict-resolve");
-    let result = (|| {
-        let report = index::rebuild_to_path(workspace, &temp_path)?;
-        if report.diagnostics > 0 {
-            let details = index::diagnostic_messages(&temp_path)?.join("\n");
-            return Err(eyre!(
-                "reindex produced {} diagnostics; fix malformed or duplicate memory files before resolving conflicts:\n{}",
-                report.diagnostics,
-                details
-            ));
-        }
-        let conn = conflict::open_index(&temp_path)?;
-        let conflict = conflict::find(&conn, id_or_prefix)?;
-        if conflict.status == conflict::ConflictStatus::Accepted {
-            return Err(eyre!(
-                "semantic conflict {} is already accepted; it must reopen with new evidence before review",
-                conflict.id
-            ));
-        }
-        Ok(conflict)
-    })();
-    match fs::remove_file(&temp_path) {
-        Ok(()) => {}
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-        Err(err) if result.is_ok() => {
-            return Err(eyre!(
-                "failed to remove temporary conflict index {}: {err}",
-                temp_path.display()
-            ));
-        }
-        Err(_) => {}
+fn refreshed_prepared_conflict(
+    workspace: &Workspace,
+    id_or_prefix: &str,
+) -> Result<conflict::Conflict> {
+    let conflicts = refreshed_conflicts_from(
+        workspace,
+        workspace,
+        false,
+        "prepared-conflict-refresh",
+        true,
+    )?;
+    let mut matches = conflicts
+        .into_iter()
+        .filter(|conflict| conflict.id == id_or_prefix || conflict.id.starts_with(id_or_prefix))
+        .collect::<Vec<_>>();
+    matches.sort_by(|left, right| left.id.cmp(&right.id));
+    match matches.len() {
+        0 => Err(eyre!("no open semantic conflict matches {id_or_prefix:?}")),
+        1 => Ok(matches.remove(0)),
+        count => Err(eyre!(
+            "semantic conflict prefix {id_or_prefix:?} is ambiguous ({count} matches)"
+        )),
     }
-    result
 }
 
 fn refreshed_conflicts(
@@ -1548,9 +2051,31 @@ fn refreshed_conflicts(
     include_accepted: bool,
     label: &str,
 ) -> Result<Vec<conflict::Conflict>> {
-    let temp_path = index::temp_index_path(workspace, label);
+    refreshed_conflicts_from(workspace, workspace, include_accepted, label, false)
+}
+
+fn refreshed_prepared_conflicts(
+    workspace: &Workspace,
+    include_accepted: bool,
+    label: &str,
+) -> Result<Vec<conflict::Conflict>> {
+    refreshed_conflicts_from(workspace, workspace, include_accepted, label, true)
+}
+
+fn refreshed_conflicts_from(
+    source: &Workspace,
+    temporary_owner: &Workspace,
+    include_accepted: bool,
+    label: &str,
+    prepared: bool,
+) -> Result<Vec<conflict::Conflict>> {
+    let temp_path = index::temp_index_path(temporary_owner, label);
     let result = (|| {
-        let report = index::rebuild_to_path(workspace, &temp_path)?;
+        let report = if prepared {
+            index::rebuild_conflicts_to_path(source, &temp_path)?
+        } else {
+            index::rebuild_to_path(source, &temp_path)?
+        };
         if report.diagnostics > 0 {
             let details = index::diagnostic_messages(&temp_path)?.join("\n");
             return Err(eyre!(
@@ -1586,15 +2111,34 @@ fn run_append(store: &ConfigStore, args: cli::AppendArgs) -> Result<()> {
     let body = args.body();
     let existing = memory::find_memory(&workspace, &args.id, false)?;
     memory::ensure_active_memory(&existing, "appended")?;
-    let options = transaction_options(args.tx, "append", &existing.metadata.id, Some(&existing))?;
+    let critical_approval = args.tx.approve_critical.clone();
+    let options = transaction_options(args.tx, "append", &existing.metadata.id, true)?;
     let id = existing.metadata.id;
-    let (memory, _) = transaction::run_mutation_with_message(&workspace, options, || {
-        let memory = memory::update_memory(&workspace, &id, body, true)?;
-        Ok((
-            memory.clone(),
-            format!("rem: append memory {}", memory.metadata.id),
-        ))
-    })?;
+    let (memory, _) = transaction::run_mutation_with_message_prepared(
+        &workspace,
+        options,
+        || {
+            let memory = memory::find_prepared_memory(&workspace, &id, false)?;
+            memory::ensure_active_memory(&memory, "appended")?;
+            authorize_prepared_memory_mutation(
+                &workspace,
+                &memory,
+                "append",
+                &id,
+                critical_approval.as_deref(),
+                false,
+                None,
+            )?;
+            Ok(memory)
+        },
+        |memory| {
+            let memory = memory::update_prepared_memory(&workspace, memory, body, true)?;
+            Ok((
+                memory.clone(),
+                format!("rem: append memory {}", memory.metadata.id),
+            ))
+        },
+    )?;
     output::line(output::action(
         "appended",
         output::paint(&memory.metadata.id, Tone::Id),
@@ -1610,63 +2154,90 @@ fn run_supersede(store: &ConfigStore, args: cli::SupersedeArgs) -> Result<()> {
     memory::ensure_active_memory(&source, "superseded")?;
 
     let body = args.body();
-    if memory::bodies_match(&source.body, &body) && !args.has_metadata_overrides() {
-        output::line(format!(
-            "{} {} {}",
-            output::paint("no-op", Tone::Warning),
-            output::paint(&source.metadata.id, Tone::Id),
-            output::key_value("reason", "unchanged-body", Tone::Muted)
-        ));
-        return Ok(());
-    }
-    let memory_type = args.resolved_type(source.metadata.memory_type);
-    let scope = args.scope.unwrap_or(source.metadata.scope);
-    let kind = args.kind.unwrap_or(source.metadata.kind);
-    let tags = if args.tags.is_empty() {
-        source.metadata.tags.clone()
-    } else {
-        args.tags
-    };
-    let new_source = args.source.unwrap_or_else(|| "supersede".to_string());
-    if let Some(source_id) = &args.source_id {
-        let matches = memory::find_memories_by_source_identity(&workspace, &new_source, source_id)?;
-        if let Some(existing) = matches.first() {
-            return Err(eyre!(
-                "source identity {:?}/{} already belongs to memory {}; use an explicit update or a new source_id",
-                new_source,
-                source_id,
-                existing.metadata.id
-            ));
-        }
-    }
-    let input = CreateMemoryInput::new(memory_type, scope, kind, body)
-        .tags(tags)
-        .source(Some(new_source))
-        .source_id(args.source_id)
-        .agent(args.agent.or(source.metadata.agent.clone()))
-        .session(args.session.or(source.metadata.session.clone()));
-    let options = transaction_options(args.tx, "supersede", &source.metadata.id, Some(&source))?;
+    let has_metadata_overrides = args.has_metadata_overrides();
+    let critical_approval = args.tx.approve_critical.clone();
+    let options = transaction_options(args.tx.clone(), "supersede", &source.metadata.id, true)?;
     let source_id = source.metadata.id;
-    let ((_, replacement), _) =
-        transaction::run_mutation_with_message(&workspace, options, || {
-            workspace.init()?;
+    let ((_, replacement), _) = transaction::run_mutation_with_message_prepared(
+        &workspace,
+        options,
+        || {
+            let memory = memory::find_prepared_memory(&workspace, &source_id, true)?;
+            memory::ensure_active_memory(&memory, "superseded")?;
+            authorize_prepared_memory_mutation(
+                &workspace,
+                &memory,
+                "supersede",
+                &source_id,
+                critical_approval.as_deref(),
+                false,
+                None,
+            )?;
+            Ok(memory)
+        },
+        |source| {
+            memory::ensure_active_memory(&source, "superseded")?;
+            if memory::bodies_match(&source.body, &body) && !has_metadata_overrides {
+                return Ok(((source, None), format!("rem: supersede memory {source_id}")));
+            }
+            let memory_type = args.resolved_type(source.metadata.memory_type);
+            let scope = args.scope.unwrap_or(source.metadata.scope);
+            let kind = args.kind.unwrap_or(source.metadata.kind);
+            let tags = if args.tags.is_empty() {
+                source.metadata.tags.clone()
+            } else {
+                args.tags
+            };
+            let new_source = args.source.unwrap_or_else(|| "supersede".to_string());
+            if let Some(requested_source_id) = &args.source_id {
+                let matches = memory::find_prepared_memories_by_source_identity(
+                    &workspace,
+                    &new_source,
+                    requested_source_id,
+                )?;
+                if let Some(existing) = matches.first() {
+                    return Err(eyre!(
+                        "source identity {:?}/{} already belongs to memory {}; use an explicit update or a new source_id",
+                        new_source,
+                        requested_source_id,
+                        existing.metadata.id
+                    ));
+                }
+            }
+            let input = CreateMemoryInput::new(memory_type, scope, kind, body)
+                .tags(tags)
+                .source(Some(new_source))
+                .source_id(args.source_id)
+                .agent(args.agent.or(source.metadata.agent.clone()))
+                .session(args.session.or(source.metadata.session.clone()));
+            policy::write_default_policies(&workspace)?;
             let (superseded, replacement) =
-                memory::supersede_memory(&workspace, &source_id, input)?;
+                memory::supersede_prepared_memory(&workspace, source, input)?;
             Ok((
-                (superseded, replacement.clone()),
+                (superseded, Some(replacement.clone())),
                 format!(
                     "rem: supersede memory {} with {}",
                     source_id, replacement.metadata.id
                 ),
             ))
-        })?;
-    output::line(format!(
-        "{} {} {} {}",
-        output::paint("superseded", Tone::Success),
-        output::paint(&source_id, Tone::Id),
-        output::paint("with", Tone::Muted),
-        output::paint(&replacement.metadata.id, Tone::Id)
-    ));
+        },
+    )?;
+    if let Some(replacement) = replacement {
+        output::line(format!(
+            "{} {} {} {}",
+            output::paint("superseded", Tone::Success),
+            output::paint(&source_id, Tone::Id),
+            output::paint("with", Tone::Muted),
+            output::paint(&replacement.metadata.id, Tone::Id)
+        ));
+    } else {
+        output::line(format!(
+            "{} {} {}",
+            output::paint("no-op", Tone::Warning),
+            output::paint(&source_id, Tone::Id),
+            output::key_value("reason", "unchanged-body", Tone::Muted)
+        ));
+    }
     Ok(())
 }
 
@@ -1720,21 +2291,20 @@ fn run_commit(store: &ConfigStore, args: cli::CommitArgs) -> Result<()> {
         }
         (false, None) => {}
     }
-    validate_external_critical_approvals(&workspace, &args.approve_critical)?;
-
     let message = args
         .message
         .unwrap_or_else(|| "rem: commit vault changes".to_string());
-    let (_, outcome) = transaction::run_mutation(
+    let critical_approvals = args.approve_critical;
+    let (_, outcome) = transaction::run_mutation_with_message_authorized(
         &workspace,
-        &message,
         transaction_options_from_parts(
             args.accept_external,
             args.restore_external,
             args.review,
             args.non_interactive,
         )?,
-        || Ok(()),
+        || validate_prepared_external_critical_approvals(&workspace, &critical_approvals),
+        || Ok(((), message)),
     )?;
 
     if let Some(commit_id) = outcome.commit_id {
@@ -1758,6 +2328,422 @@ fn run_commit(store: &ConfigStore, args: cli::CommitArgs) -> Result<()> {
     }
 
     Ok(())
+}
+
+fn run_approval_command(store: &ConfigStore, command: ApprovalCommand) -> Result<()> {
+    let workspace = active_workspace(store)?;
+    match command {
+        ApprovalCommand::Enroll(args) => run_approval_enroll(&workspace, args),
+        ApprovalCommand::Rotate(args) => run_approval_rotate(&workspace, args),
+        ApprovalCommand::Status => run_approval_status(&workspace),
+    }
+}
+
+fn run_approval_enroll(workspace: &Workspace, args: cli::ApprovalEnrollArgs) -> Result<()> {
+    validate_mutation_workspace(workspace)?;
+    let public_key_path = absolute_cli_path(&args.public_key)?;
+    let public_key = approval::read_pinned_public_key(&public_key_path)?;
+    let fingerprint = approval::public_key_fingerprint(&public_key)?;
+    require_confirmed_fingerprint(&fingerprint, &args.confirm_fingerprint)?;
+
+    let legacy_applied = transaction::with_consistent_read(workspace, || {
+        if approval_ledger::load_validated(workspace)?.is_some() {
+            return Err(eyre!("human-approval trust is already enrolled"));
+        }
+        conflict_batch::applied_v2_batch_ids(workspace)
+    })?;
+    let core =
+        approval::AnchorCore::genesis(approval::generate_vault_id()?, &public_key, legacy_applied)?;
+    let challenge = approval::ApprovalChallenge::enrollment(&core)?;
+    print_approval_request(&challenge, &fingerprint);
+    let signing_key = required_approval_key(&args.signing)?;
+    let signer = approval_signer(&args.signing.provider, &signing_key)?;
+    let (signature, _) = signer.sign_and_verify(workspace.root(), &challenge, &public_key)?;
+    let anchor_id = core.anchor_id()?;
+    let proof = approval::ProofRecord::new(
+        approval::ProofKind::EnrollmentPossession,
+        &challenge,
+        anchor_id.clone(),
+        &public_key,
+        &signature,
+    )?;
+    let proof_id = proof.id()?;
+    let anchor = approval::AnchorRecord::enrollment(core.clone(), proof_id)?;
+    let vault = approval::VaultRecord::new(&core)?;
+
+    let expected_anchor = anchor_id.clone();
+    let expected_public_key = public_key.clone();
+    let ((anchor_id, epoch), outcome) = transaction::run_mutation_with_message_prepared(
+        workspace,
+        approval_transaction_options(),
+        || {
+            if approval_ledger::load_validated(workspace)?.is_some() {
+                return Err(eyre!(
+                    "human-approval trust changed while waiting for enrollment approval; retry"
+                ));
+            }
+            let current_v2 = conflict_batch::applied_v2_batch_ids(workspace)?;
+            if current_v2 != core.legacy_applied_batch_ids {
+                return Err(eyre!(
+                    "the applied legacy-v2 batch set changed while waiting for enrollment approval; retry"
+                ));
+            }
+            validate_ceremony_proof(
+                &proof,
+                approval::ProofKind::EnrollmentPossession,
+                &core,
+                &expected_anchor,
+                &expected_public_key,
+            )?;
+            Ok(())
+        },
+        |_| {
+            let trust = approval::write_enrollment(
+                workspace.root(),
+                &vault,
+                &anchor,
+                std::slice::from_ref(&proof),
+            )?;
+            Ok((
+                (trust.tip().anchor_id.clone(), trust.tip().core.epoch),
+                format!("rem: enroll human approval anchor {expected_anchor}"),
+            ))
+        },
+    )?;
+
+    output::line(format!(
+        "{} {} {} {}",
+        output::paint("approval-anchor-enrolled", Tone::Success),
+        output::key_value("anchor", anchor_id, Tone::Id),
+        output::key_value("epoch", epoch, Tone::Number),
+        output::key_value("fingerprint", fingerprint, Tone::Id)
+    ));
+    print_commit(&outcome);
+    Ok(())
+}
+
+fn run_approval_rotate(workspace: &Workspace, args: cli::ApprovalRotateArgs) -> Result<()> {
+    validate_mutation_workspace(workspace)?;
+    let public_key_path = absolute_cli_path(&args.public_key)?;
+    let new_public_key = approval::read_pinned_public_key(&public_key_path)?;
+    let new_fingerprint = approval::public_key_fingerprint(&new_public_key)?;
+    require_confirmed_fingerprint(&new_fingerprint, &args.confirm_fingerprint)?;
+
+    let current = transaction::with_consistent_read(workspace, || {
+        approval_ledger::require_validated(workspace)
+    })?;
+    let prior_anchor_id = current.tip().anchor_id.clone();
+    let prior_public_key = current.tip().core.public_key.clone();
+    let core = approval::AnchorCore::rotation(&current, &new_public_key)?;
+    let new_anchor_id = core.anchor_id()?;
+    let authorization_challenge = approval::ApprovalChallenge::rotation_authorization(&core)?;
+    let possession_challenge = approval::ApprovalChallenge::rotation_possession(&core)?;
+
+    let current_key = absolute_cli_path(&args.current_key)?;
+    let current_signer = approval_signer(&args.provider, &current_key)?;
+    let current_fingerprint = approval::public_key_fingerprint(&prior_public_key)?;
+    print_approval_request(&authorization_challenge, &current_fingerprint);
+    let (authorization_signature, _) = current_signer.sign_and_verify(
+        workspace.root(),
+        &authorization_challenge,
+        &prior_public_key,
+    )?;
+    let authorization_proof = approval::ProofRecord::new(
+        approval::ProofKind::RotationAuthorization,
+        &authorization_challenge,
+        prior_anchor_id.clone(),
+        &prior_public_key,
+        &authorization_signature,
+    )?;
+
+    let new_key = absolute_cli_path(&args.new_key)?;
+    let new_signer = approval_signer(&args.provider, &new_key)?;
+    print_approval_request(&possession_challenge, &new_fingerprint);
+    let (possession_signature, _) =
+        new_signer.sign_and_verify(workspace.root(), &possession_challenge, &new_public_key)?;
+    let possession_proof = approval::ProofRecord::new(
+        approval::ProofKind::RotationPossession,
+        &possession_challenge,
+        new_anchor_id.clone(),
+        &new_public_key,
+        &possession_signature,
+    )?;
+    let anchor = approval::AnchorRecord::rotation(
+        core.clone(),
+        authorization_proof.id()?,
+        possession_proof.id()?,
+    )?;
+
+    let expected_prior = prior_anchor_id.clone();
+    let expected_new = new_anchor_id.clone();
+    let ((anchor_id, epoch), outcome) = transaction::run_mutation_with_message_prepared(
+        workspace,
+        approval_transaction_options(),
+        || {
+            let locked = approval_ledger::require_validated(workspace)?;
+            if locked.tip().anchor_id != expected_prior {
+                return Err(eyre!(
+                    "approval trust changed while waiting for rotation approval; retry"
+                ));
+            }
+            let locked_core = approval::AnchorCore::rotation(&locked, &new_public_key)?;
+            if locked_core != core {
+                return Err(eyre!(
+                    "approval rotation target changed while waiting for approval; retry"
+                ));
+            }
+            validate_ceremony_proof(
+                &authorization_proof,
+                approval::ProofKind::RotationAuthorization,
+                &core,
+                &prior_anchor_id,
+                &prior_public_key,
+            )?;
+            validate_ceremony_proof(
+                &possession_proof,
+                approval::ProofKind::RotationPossession,
+                &core,
+                &new_anchor_id,
+                &new_public_key,
+            )?;
+            Ok(())
+        },
+        |_| {
+            let trust = approval::write_rotation(
+                workspace.root(),
+                &anchor,
+                &[authorization_proof.clone(), possession_proof.clone()],
+            )?;
+            Ok((
+                (trust.tip().anchor_id.clone(), trust.tip().core.epoch),
+                format!("rem: rotate human approval anchor {expected_new}"),
+            ))
+        },
+    )?;
+
+    output::line(format!(
+        "{} {} {} {}",
+        output::paint("approval-anchor-rotated", Tone::Success),
+        output::key_value("anchor", anchor_id, Tone::Id),
+        output::key_value("epoch", epoch, Tone::Number),
+        output::key_value("fingerprint", new_fingerprint, Tone::Id)
+    ));
+    print_commit(&outcome);
+    Ok(())
+}
+
+fn run_approval_status(workspace: &Workspace) -> Result<()> {
+    transaction::with_consistent_read(workspace, || {
+        let Some(trust) = approval_ledger::load_validated(workspace)? else {
+            output::line(output::colon_value(
+                "approval_trust",
+                "not-enrolled",
+                Tone::Warning,
+            ));
+            return Ok(());
+        };
+        let tip = trust.tip();
+        output::line(output::colon_value(
+            "approval_trust",
+            "enrolled",
+            Tone::Success,
+        ));
+        output::line(output::colon_value(
+            "vault_id",
+            &trust.vault.vault_id,
+            Tone::Id,
+        ));
+        output::line(output::colon_value("anchor_id", &tip.anchor_id, Tone::Id));
+        output::line(output::colon_value(
+            "trust_epoch",
+            tip.core.epoch,
+            Tone::Number,
+        ));
+        output::line(output::colon_value(
+            "fingerprint",
+            approval::public_key_fingerprint(&tip.core.public_key)?,
+            Tone::Id,
+        ));
+        output::line(output::colon_value(
+            "anchors",
+            trust.anchors().len(),
+            Tone::Number,
+        ));
+        output::line(output::colon_value(
+            "proofs",
+            trust.proofs().len(),
+            Tone::Number,
+        ));
+        output::line(output::colon_value(
+            "legacy_applied_v2",
+            trust.legacy_applied_batch_ids().len(),
+            Tone::Number,
+        ));
+        Ok(())
+    })
+}
+
+fn required_approval_key(args: &cli::ApprovalSigningArgs) -> Result<PathBuf> {
+    let path = args.approval_key.as_ref().ok_or_else(|| {
+        eyre!("this operation requires --approval-key PATH for the enrolled hardware key")
+    })?;
+    absolute_cli_path(path)
+}
+
+#[derive(Clone)]
+struct PendingOperationApproval {
+    proof: approval::ProofRecord,
+    proof_id: String,
+    challenge: approval::ApprovalChallenge,
+}
+
+fn acquire_operation_approval(
+    workspace: &Workspace,
+    signing: &cli::ApprovalSigningArgs,
+    trust: &approval::ValidatedTrust,
+    challenge: approval::ApprovalChallenge,
+    kind: approval::ProofKind,
+) -> Result<PendingOperationApproval> {
+    let key_path = required_approval_key(signing)?;
+    let signer = approval_signer(&signing.provider, &key_path)?;
+    let tip = trust.tip();
+    let fingerprint = approval::public_key_fingerprint(&tip.core.public_key)?;
+    print_approval_request(&challenge, &fingerprint);
+    let (signature, _) =
+        signer.sign_and_verify(workspace.root(), &challenge, &tip.core.public_key)?;
+    let proof = approval::ProofRecord::new(
+        kind,
+        &challenge,
+        tip.anchor_id.clone(),
+        &tip.core.public_key,
+        &signature,
+    )?;
+    let proof_id = proof.id()?;
+    Ok(PendingOperationApproval {
+        proof,
+        proof_id,
+        challenge,
+    })
+}
+
+fn validate_operation_approval_locked(
+    workspace: &Workspace,
+    pending: &PendingOperationApproval,
+    expected_kind: approval::ProofKind,
+    expected_subject_id: &str,
+    expected_subject_digest: [u8; 32],
+) -> Result<()> {
+    let trust = approval_ledger::require_validated(workspace)?;
+    let binding = trust.binding()?;
+    let challenge = pending.proof.challenge()?;
+    if pending.proof.id()? != pending.proof_id
+        || pending.proof.kind != expected_kind
+        || challenge != pending.challenge
+        || challenge.vault_id != binding.vault_id
+        || challenge.anchor_id != binding.anchor_id
+        || challenge.trust_epoch != binding.trust_epoch
+        || challenge.legacy_applied_batch_ids != binding.legacy_applied_batch_ids
+        || challenge.subject_id != expected_subject_id
+        || challenge.subject_digest != expected_subject_digest
+        || pending.proof.signer_anchor_id != trust.tip().anchor_id
+        || pending.proof.signer_public_key != trust.tip().core.public_key
+    {
+        return Err(eyre!(
+            "human approval does not match the exact locked trust epoch and operation subject; retry"
+        ));
+    }
+    pending.proof.validate_self()?;
+    Ok(())
+}
+
+fn approval_signer(
+    provider: &cli::ApprovalProviderArgs,
+    key_path: &Path,
+) -> Result<approval::ExternalSigner> {
+    let binary = provider.approval_signer.as_ref().ok_or_else(|| {
+        eyre!("this operation requires --approval-signer ABSOLUTE_PATH; signer discovery through PATH is not trusted")
+    })?;
+    let mut signer = approval::ExternalSigner::new(
+        binary,
+        key_path,
+        Duration::from_secs(provider.approval_timeout_seconds),
+    )?;
+    if let Some(sk_provider) = &provider.approval_sk_provider {
+        signer = signer.with_sk_provider(sk_provider)?;
+    }
+    Ok(signer)
+}
+
+fn absolute_cli_path(path: &Path) -> Result<PathBuf> {
+    if path.is_absolute() {
+        Ok(path.to_path_buf())
+    } else {
+        Ok(env::current_dir()
+            .wrap_err("failed to resolve the current directory")?
+            .join(path))
+    }
+}
+
+fn require_confirmed_fingerprint(actual: &str, confirmed: &str) -> Result<()> {
+    if actual != confirmed {
+        return Err(eyre!(
+            "approval key fingerprint confirmation mismatch: exact fingerprint is {actual}; inspect it through a trusted channel before retrying"
+        ));
+    }
+    Ok(())
+}
+
+fn print_approval_request(challenge: &approval::ApprovalChallenge, fingerprint: &str) {
+    output::line(format!(
+        "{} {} {} {} {}",
+        output::paint("human-approval-required", Tone::Warning),
+        output::key_value("action", format!("{:?}", challenge.action), Tone::Kind),
+        output::key_value("subject", &challenge.subject_id, Tone::Id),
+        output::key_value("digest", hex_sha256(&challenge.subject_digest), Tone::Id),
+        output::key_value("key", fingerprint, Tone::Id),
+    ));
+}
+
+fn validate_ceremony_proof(
+    proof: &approval::ProofRecord,
+    expected_kind: approval::ProofKind,
+    target: &approval::AnchorCore,
+    signer_anchor_id: &str,
+    signer_public_key: &str,
+) -> Result<()> {
+    let challenge = proof.challenge()?;
+    if proof.kind != expected_kind
+        || proof.signer_anchor_id != signer_anchor_id
+        || proof.signer_public_key != signer_public_key
+        || challenge.anchor_id != target.anchor_id()?
+        || challenge.trust_epoch != target.epoch
+        || challenge.subject_id != target.anchor_id()?
+        || challenge.subject_digest != target.subject_digest()?
+        || challenge.legacy_applied_batch_ids != target.legacy_applied_batch_ids
+    {
+        return Err(eyre!(
+            "approval ceremony proof does not match the exact locked anchor target"
+        ));
+    }
+    proof.validate_self()?;
+    Ok(())
+}
+
+fn approval_transaction_options() -> TransactionOptions {
+    TransactionOptions {
+        external_policy: ExternalChangePolicy::Abort,
+        non_interactive: true,
+    }
+}
+
+fn hex_sha256(digest: &[u8; 32]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut encoded = String::with_capacity(64);
+    for byte in digest {
+        encoded.push(char::from(HEX[usize::from(byte >> 4)]));
+        encoded.push(char::from(HEX[usize::from(byte & 0x0f)]));
+    }
+    encoded
 }
 
 fn run_profile_command(store: ConfigStore, command: ProfileCommand) -> Result<()> {
@@ -1845,11 +2831,130 @@ fn run_profile_command(store: ConfigStore, command: ProfileCommand) -> Result<()
     Ok(())
 }
 
+fn authorize_prepared_memory_mutation(
+    workspace: &Workspace,
+    memory: &memory::Memory,
+    command: &str,
+    expected_id: &str,
+    approve_critical: Option<&str>,
+    hard_delete: bool,
+    approve_hard_delete: Option<&str>,
+) -> Result<()> {
+    let baseline_id = &memory.metadata.id;
+    if baseline_id != expected_id {
+        return Err(eyre!(
+            "mutation target changed while resolving external changes: requested {expected_id}, resolved {baseline_id}; retry with the exact resolved memory id"
+        ));
+    }
+
+    let is_critical = memory.metadata.tags.iter().any(|tag| tag == "critical");
+    let external_critical = prepared_external_critical_ids(workspace)?;
+    let unrelated = external_critical
+        .iter()
+        .filter(|id| id.as_str() != baseline_id.as_str())
+        .cloned()
+        .collect::<Vec<_>>();
+    if !unrelated.is_empty() {
+        return Err(external_critical_commit_first_error(&unrelated));
+    }
+    let requires_critical = is_critical || external_critical.contains(baseline_id.as_str());
+    let expected_critical = format!("{command}:{baseline_id}");
+    match (requires_critical, approve_critical) {
+        (true, Some(approval)) if approval == expected_critical => {}
+        (true, _) => {
+            return Err(eyre!(
+                "direct mutation of a critical memory requires --approve-critical {expected_critical}"
+            ));
+        }
+        (false, Some(_)) => {
+            return Err(eyre!(
+                "--approve-critical is only valid for the exact critical memory being mutated"
+            ));
+        }
+        (false, None) => {}
+    }
+
+    if hard_delete && approve_hard_delete != Some(baseline_id.as_str()) {
+        return Err(eyre!(
+            "hard delete requires --approve-hard-delete {baseline_id}; prefixes and reusable approvals are not accepted"
+        ));
+    }
+    Ok(())
+}
+
+fn authorize_prepared_non_target_mutation(
+    workspace: &Workspace,
+    approve_critical: Option<&str>,
+) -> Result<()> {
+    let critical = prepared_external_critical_ids(workspace)?;
+    if !critical.is_empty() {
+        return Err(external_critical_commit_first_error(
+            &critical.into_iter().collect::<Vec<_>>(),
+        ));
+    }
+    if approve_critical.is_some() {
+        return Err(eyre!(
+            "--approve-critical is only valid for the exact critical memory being mutated"
+        ));
+    }
+    Ok(())
+}
+
+fn external_critical_commit_first_error(ids: &[String]) -> color_eyre::Report {
+    let commands = ids
+        .iter()
+        .map(|id| format!("rem commit --accept-external --approve-critical commit:{id}"))
+        .collect::<Vec<_>>()
+        .join("; ");
+    eyre!(
+        "accepted external critical memory changes must be committed separately before an automatic mutation; run {commands}"
+    )
+}
+
+fn prepared_external_critical_ids(workspace: &Workspace) -> Result<BTreeSet<String>> {
+    let mut critical_ids = BTreeSet::new();
+    let head = transaction::prepared_head_before()?;
+    for entry in transaction::prepared_external_changes()? {
+        let mut paths = vec![entry.path];
+        if let Some(original) = entry.original_path {
+            paths.push(original);
+        }
+        for relative in paths {
+            if !is_memory_relative_path(&relative) {
+                continue;
+            }
+            let working_path = workspace.root().join(&relative);
+            if let Some(raw) = transaction::read_prepared_baseline_regular_optional(&working_path)?
+            {
+                let raw = std::str::from_utf8(&raw).map_err(|_| {
+                    eyre!("resolved Prepared baseline memory {relative} is not valid UTF-8")
+                })?;
+                if let Some(id) = critical_memory_id_from_document(raw, &relative)? {
+                    critical_ids.insert(id);
+                }
+            }
+            if let Some(head) = head.as_deref() {
+                let shown = git_command::in_repository(workspace.root())
+                    .args(["show", &format!("{head}:{relative}")])
+                    .output()?;
+                if shown.status.success() {
+                    let raw = String::from_utf8(shown.stdout)
+                        .map_err(|_| eyre!("tracked memory {relative} is not valid UTF-8"))?;
+                    if let Some(id) = critical_memory_id_from_document(&raw, &relative)? {
+                        critical_ids.insert(id);
+                    }
+                }
+            }
+        }
+    }
+    Ok(critical_ids)
+}
+
 fn transaction_options(
     args: cli::MutationArgs,
     command: &str,
     target: &str,
-    critical_memory: Option<&memory::Memory>,
+    _direct_memory_target: bool,
 ) -> Result<TransactionOptions> {
     let restore_approval = format!("{command}:{target}");
     match (
@@ -1870,27 +2975,6 @@ fn transaction_options(
         (false, None) => {}
     }
 
-    let critical_approval = critical_memory
-        .filter(|memory| memory.metadata.tags.iter().any(|tag| tag == "critical"))
-        .map(|memory| format!("{command}:{}", memory.metadata.id));
-    match (
-        critical_approval.as_deref(),
-        args.approve_critical.as_deref(),
-    ) {
-        (Some(expected), Some(approval)) if approval == expected => {}
-        (Some(expected), _) => {
-            return Err(eyre!(
-                "direct mutation of a critical memory requires --approve-critical {expected}"
-            ));
-        }
-        (None, Some(_)) => {
-            return Err(eyre!(
-                "--approve-critical is only valid for the exact critical memory being mutated"
-            ));
-        }
-        (None, None) => {}
-    }
-
     transaction_options_from_parts(
         args.accept_external,
         args.restore_external,
@@ -1899,46 +2983,11 @@ fn transaction_options(
     )
 }
 
-fn validate_external_critical_approvals(workspace: &Workspace, approvals: &[String]) -> Result<()> {
-    let mut critical_ids = BTreeSet::new();
-    for entry in transaction::git_status(workspace.root())? {
-        let mut paths = vec![entry.path];
-        if let Some(original) = entry.original_path {
-            paths.push(original);
-        }
-        for relative in paths {
-            if !is_memory_relative_path(&relative) {
-                continue;
-            }
-            let working_path = workspace.root().join(&relative);
-            if let Ok(metadata) = fs::symlink_metadata(&working_path)
-                && metadata.is_file()
-                && !metadata.file_type().is_symlink()
-            {
-                let raw = fs::read_to_string(&working_path).map_err(|err| {
-                    eyre!(
-                        "failed to inspect externally changed memory {}: {err}",
-                        working_path.display()
-                    )
-                })?;
-                if let Some(id) = critical_memory_id_from_document(&raw, &relative)? {
-                    critical_ids.insert(id);
-                }
-            }
-
-            let shown = git_command::in_repository(workspace.root())
-                .args(["show", &format!("HEAD:{relative}")])
-                .output()?;
-            if shown.status.success() {
-                let raw = String::from_utf8(shown.stdout)
-                    .map_err(|_| eyre!("tracked memory {relative} is not valid UTF-8"))?;
-                if let Some(id) = critical_memory_id_from_document(&raw, &relative)? {
-                    critical_ids.insert(id);
-                }
-            }
-        }
-    }
-
+fn validate_prepared_external_critical_approvals(
+    workspace: &Workspace,
+    approvals: &[String],
+) -> Result<()> {
+    let critical_ids = prepared_external_critical_ids(workspace)?;
     let expected = critical_ids
         .into_iter()
         .map(|id| format!("commit:{id}"))
@@ -2103,6 +3152,144 @@ fn run_editor(editor: &str, path: &Path) -> Result<std::process::ExitStatus> {
         .arg(path)
         .status()
         .map_err(Into::into)
+}
+
+fn run_editor_on_temporary_copy(
+    editor: &str,
+    original: &[u8],
+    vault_root: &Path,
+) -> Result<Vec<u8>> {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let temporary_root = env::temp_dir();
+    let resolved_temporary_root = temporary_root.canonicalize().wrap_err_with(|| {
+        format!(
+            "failed to resolve system temporary directory {}",
+            temporary_root.display()
+        )
+    })?;
+    let resolved_vault_root = vault_root
+        .canonicalize()
+        .wrap_err_with(|| format!("failed to resolve vault root {}", vault_root.display()))?;
+    if resolved_temporary_root.starts_with(&resolved_vault_root) {
+        return Err(eyre!(
+            "system temporary directory is inside the vault; refusing to expose an editor scratch file there"
+        ));
+    }
+    let temporary_dir =
+        resolved_temporary_root.join(format!("rem-editor-{}-{nanos}", std::process::id()));
+    fs::create_dir(&temporary_dir).wrap_err_with(|| {
+        format!(
+            "failed to create private editor directory {}",
+            temporary_dir.display()
+        )
+    })?;
+    #[cfg(unix)]
+    fs::set_permissions(&temporary_dir, fs::Permissions::from_mode(0o700)).wrap_err_with(|| {
+        format!(
+            "failed to restrict private editor directory {}",
+            temporary_dir.display()
+        )
+    })?;
+    let directory_identity = fs::symlink_metadata(&temporary_dir)
+        .wrap_err_with(|| format!("failed to inspect {}", temporary_dir.display()))?;
+    let temporary = temporary_dir.join("memory.md");
+    let mut create_options = fs::OpenOptions::new();
+    create_options.create_new(true).write(true);
+    #[cfg(unix)]
+    create_options.mode(0o600);
+    let mut file = create_options
+        .open(&temporary)
+        .wrap_err_with(|| format!("failed to create editor copy {}", temporary.display()))?;
+    file.write_all(original)
+        .and_then(|_| file.sync_all())
+        .wrap_err_with(|| format!("failed to persist editor copy {}", temporary.display()))?;
+    let initial_identity = file
+        .metadata()
+        .wrap_err_with(|| format!("failed to inspect editor copy {}", temporary.display()))?;
+    drop(file);
+
+    let status = run_editor(editor, &temporary)?;
+    if !status.success() {
+        return Err(eyre!(
+            "editor exited with status {status}; private editor data was preserved at {}",
+            temporary_dir.display()
+        ));
+    }
+    let mut read_options = fs::OpenOptions::new();
+    read_options.read(true);
+    #[cfg(unix)]
+    read_options.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+    let mut edited_file = read_options.open(&temporary).wrap_err_with(|| {
+        format!(
+            "editor copy {} is not a safe regular file; it was preserved in {}",
+            temporary.display(),
+            temporary_dir.display()
+        )
+    })?;
+    let edited_identity = edited_file
+        .metadata()
+        .wrap_err_with(|| format!("failed to inspect editor copy {}", temporary.display()))?;
+    if !edited_identity.is_file() {
+        return Err(eyre!(
+            "editor replaced its temporary copy {} with a non-regular file; it was preserved in {}",
+            temporary.display(),
+            temporary_dir.display()
+        ));
+    }
+    if !same_file_identity(&initial_identity, &edited_identity) {
+        return Err(eyre!(
+            "editor replaced its temporary copy {}; replacement was preserved at {}",
+            temporary.display(),
+            temporary.display()
+        ));
+    }
+    let mut edited = Vec::new();
+    edited_file
+        .read_to_end(&mut edited)
+        .wrap_err_with(|| format!("failed to read editor copy {}", temporary.display()))?;
+    transaction::run_test_transaction_hook("before-editor-temp-cleanup")?;
+    let current_identity = fs::symlink_metadata(&temporary).wrap_err_with(|| {
+        format!(
+            "editor copy changed before cleanup; preserved private directory {}",
+            temporary_dir.display()
+        )
+    })?;
+    if !same_file_identity(&edited_identity, &current_identity) {
+        return Err(eyre!(
+            "editor copy changed before cleanup; replacement was preserved at {}",
+            temporary.display()
+        ));
+    }
+    fs::remove_file(&temporary)
+        .wrap_err_with(|| format!("failed to remove editor copy {}", temporary.display()))?;
+    let current_directory_identity = fs::symlink_metadata(&temporary_dir)
+        .wrap_err_with(|| format!("failed to inspect {}", temporary_dir.display()))?;
+    if !same_file_identity(&directory_identity, &current_directory_identity) {
+        return Err(eyre!(
+            "private editor directory changed before cleanup; replacement was preserved at {}",
+            temporary_dir.display()
+        ));
+    }
+    fs::remove_dir(&temporary_dir).wrap_err_with(|| {
+        format!(
+            "failed to remove private editor directory {}",
+            temporary_dir.display()
+        )
+    })?;
+    Ok(edited)
+}
+
+#[cfg(unix)]
+fn same_file_identity(left: &fs::Metadata, right: &fs::Metadata) -> bool {
+    left.dev() == right.dev() && left.ino() == right.ino()
+}
+
+#[cfg(not(unix))]
+fn same_file_identity(_left: &fs::Metadata, _right: &fs::Metadata) -> bool {
+    false
 }
 
 fn print_config(config: &AppConfig) -> Result<()> {

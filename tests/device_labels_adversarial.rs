@@ -680,7 +680,8 @@ fn post_commit_replacement_cannot_bypass_exact_commit_verification() {
     assert!(project.init_git(None));
     project.rem_init(NATIVE_ID);
     let head_before = project.head();
-    let index_before = fs::read(project.index_path()).unwrap();
+    let cache_before = fs::read(project.index_path()).unwrap();
+    let device_rows_before = project.device_rows();
 
     let hook = project.vault.join(".git/hooks/post-commit");
     fs::write(
@@ -691,6 +692,8 @@ good=$(git rev-parse HEAD)
 parent=$(git rev-parse HEAD^)
 tree=$(git rev-parse "$good^{tree}")
 bad=$(printf '%s\n' 'replacement-hidden commit without REM trailers' | git commit-tree "$tree" -p "$parent")
+printf '%s\n' "$good" > "$(git rev-parse --git-path rem-good-candidate)"
+printf '%s\n' "$bad" > "$(git rev-parse --git-path rem-bad-replacement)"
 git update-ref HEAD "$bad" "$good"
 git replace "$bad" "$good"
 "#,
@@ -712,29 +715,149 @@ git replace "$bad" "$good"
         !result.status.success(),
         "replacement-hidden commit unexpectedly passed exact verification"
     );
-    assert_eq!(project.head(), head_before);
-    assert_eq!(fs::read(project.index_path()).unwrap(), index_before);
-    assert!(
-        !project
-            .vault
-            .join("memories/short/replacement-bypass.md")
-            .exists()
+    let error = format!(
+        "{}{}",
+        String::from_utf8_lossy(&result.stdout),
+        String::from_utf8_lossy(&result.stderr)
     );
-    assert_eq!(
-        project.git_ok(&["log", "--branches", "--format=%s"]),
-        "rem: initialize vault\n"
+    assert!(
+        error.contains("commit or commit topology")
+            || error.contains("exact")
+            || error.contains("refusing"),
+        "unexpected replacement error: {error}"
     );
 
-    fs::remove_file(&hook).unwrap();
-    for replaced in project.git_ok(&["replace", "-l"]).lines() {
-        project.git_ok(&["replace", "-d", replaced]);
-    }
-    let doctor = project.rem_ok(&["doctor"], NATIVE_ID);
-    assert!(
-        doctor.contains("commit device cache ready commits=1 devices=1 undefined=0"),
-        "{doctor}"
+    let good = fs::read_to_string(project.vault.join(".git/rem-good-candidate"))
+        .unwrap()
+        .trim()
+        .to_owned();
+    let bad = fs::read_to_string(project.vault.join(".git/rem-bad-replacement"))
+        .unwrap()
+        .trim()
+        .to_owned();
+    assert_ne!(good, bad);
+    assert_ne!(bad, head_before);
+    assert_eq!(project.head(), bad, "rem reset an unknown replacement OID");
+    assert_eq!(
+        project.git_ok(&["rev-parse", &format!("{good}^")]).trim(),
+        head_before
     );
-    project.assert_clean();
+    assert_eq!(
+        project.git_ok(&["rev-parse", &format!("{bad}^")]).trim(),
+        head_before
+    );
+    assert_eq!(
+        project
+            .git_ok(&["rev-parse", &format!("{good}^{{tree}}")])
+            .trim(),
+        project
+            .git_ok(&["rev-parse", &format!("{bad}^{{tree}}")])
+            .trim()
+    );
+    let raw_bad = Command::new("git")
+        .arg("-C")
+        .arg(&project.vault)
+        .env("GIT_NO_REPLACE_OBJECTS", "1")
+        .args(["cat-file", "commit", &bad])
+        .output()
+        .unwrap();
+    assert!(raw_bad.status.success());
+    assert!(
+        String::from_utf8_lossy(&raw_bad.stdout)
+            .contains("replacement-hidden commit without REM trailers")
+    );
+    assert!(
+        !raw_bad
+            .stdout
+            .windows(b"Rem-Transaction:".len())
+            .any(|window| { window == b"Rem-Transaction:" })
+    );
+
+    let memory_files = fs::read_dir(project.vault.join("memories/short"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|extension| extension == "md"))
+        .collect::<Vec<_>>();
+    assert_eq!(memory_files.len(), 1);
+    let transaction_bytes = fs::read(&memory_files[0]).unwrap();
+    assert!(
+        transaction_bytes
+            .windows(b"post-commit replacement must not validate".len())
+            .any(|window| window == b"post-commit replacement must not validate")
+    );
+    assert_eq!(
+        project.git_ok(&["write-tree"]).trim(),
+        project
+            .git_ok(&["rev-parse", &format!("{good}^{{tree}}")])
+            .trim()
+    );
+    assert_eq!(project.git_ok(&["status", "--short"]), "");
+
+    let tx_root = project.vault.join(".rem/tx");
+    let journals = fs::read_dir(&tx_root)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.is_dir())
+        .collect::<Vec<_>>();
+    assert_eq!(journals.len(), 1, "unknown replacement lost its journal");
+    let journal_path = journals[0].join("journal.toml");
+    let journal_before_recovery = fs::read(&journal_path).unwrap();
+    let journal =
+        toml::from_str::<toml::Value>(std::str::from_utf8(&journal_before_recovery).unwrap())
+            .unwrap();
+    assert_eq!(
+        journal
+            .get("candidate_commit_id")
+            .and_then(toml::Value::as_str),
+        Some(good.as_str())
+    );
+    assert_eq!(
+        journal.get("commit_id").and_then(toml::Value::as_str),
+        None,
+        "replacement was falsely finalized"
+    );
+    assert_eq!(project.device_rows(), device_rows_before);
+    let cache_before_recovery = fs::read(project.index_path()).unwrap();
+    assert_ne!(cache_before_recovery, cache_before);
+    let refs_before_recovery = project.git_ok(&["show-ref"]);
+    let index_tree_before_recovery = project.git_ok(&["write-tree"]);
+    let status_before_recovery = project.git_ok(&["status", "--short"]);
+    assert!(!tx_root.join("active.lock").exists());
+
+    let recovery = project.rem(&["recover"], NATIVE_ID);
+    assert!(
+        !recovery.status.success(),
+        "unknown replacement recovery succeeded"
+    );
+    let recovery_error = format!(
+        "{}{}",
+        String::from_utf8_lossy(&recovery.stdout),
+        String::from_utf8_lossy(&recovery.stderr)
+    );
+    assert!(
+        recovery_error.contains("exact in-flight commit")
+            || recovery_error.contains("HEAD")
+            || recovery_error.contains("refusing"),
+        "unexpected replacement recovery error: {recovery_error}"
+    );
+    assert_eq!(project.head(), bad);
+    assert_eq!(project.git_ok(&["show-ref"]), refs_before_recovery);
+    assert_eq!(project.git_ok(&["write-tree"]), index_tree_before_recovery);
+    assert_eq!(
+        project.git_ok(&["status", "--short"]),
+        status_before_recovery
+    );
+    assert_eq!(fs::read(&memory_files[0]).unwrap(), transaction_bytes);
+    assert_eq!(
+        fs::read(project.index_path()).unwrap(),
+        cache_before_recovery
+    );
+    assert_eq!(fs::read(&journal_path).unwrap(), journal_before_recovery);
+    assert_eq!(project.device_rows(), device_rows_before);
+    assert!(journal_path.is_file());
+    assert!(!tx_root.join("recovery.lock").exists());
+
+    assert!(hook.is_file());
 }
 
 #[test]

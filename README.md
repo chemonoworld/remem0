@@ -38,12 +38,22 @@ The active, intentionally small development backlog is in [TODO.md](TODO.md).
       batch.md
       items/<conflict-id>.md
     history/<conflict-id>/<event-id>.md
+  approvals/
+    vault.toml
+    anchors/<anchor-id>.toml
+    proofs/<approval-id>.toml
   .rem/
     cache/
     tx/
+    recovery-conflicts/
+    retained-quarantines/
 ```
 
 ## Setup
+
+`rem` requires Git 2.36 or newer. Transactions use Git's supported `hook run`
+interface so hooks can execute before an exact commit object is journaled and
+published with a compare-and-swap ref update.
 
 ```sh
 mkdir -p ~/rem-vault
@@ -62,8 +72,12 @@ remains the transaction log.
 cargo run -- init --root ~/Documents/MyVault --storage obsidian
 ```
 
-`rem` automatically keeps `.rem/cache/` and `.rem/tx/` out of Git. SQLite stays
-local and rebuildable; Markdown plus Git commits are the durable state.
+`rem` automatically keeps `.rem/cache/`, `.rem/tx/`,
+`.rem/recovery-conflicts/`, and `.rem/retained-quarantines/` out of Git. SQLite
+stays local and rebuildable; Markdown plus Git commits are the durable state.
+Recovery-conflict artifacts are local evidence and can contain byte-exact
+copies of divergent vault data, so inspect and resolve them deliberately rather
+than publishing them.
 Memory Markdown files must be regular files inside the vault; `rem` refuses to
 mutate a symlinked memory because Git would only record the link, not its target
 content.
@@ -71,6 +85,78 @@ If the vault already has uncommitted files during init, pass
 `--accept-external` to include them in the initialization commit or
 `--restore-external --approve-restore-external init:<exact-vault-root>` to
 discard them first. Restore approval is bound to the exact command and target.
+
+### Human-owned conflict approval
+
+Conflict decisions and batch application require an enrolled OpenSSH FIDO2
+security-key anchor. A terminal prompt is only an interaction boundary;
+`--reviewer`, `--approver`, and TTY presence are not authentication. The
+tracked `approvals/` records bind each human operation to the vault ID, trust
+epoch, action, batch ID, exact decision/review subject, fresh nonce, and the
+enrolled key. Review, accept, resolve, and apply use separate signing purposes,
+so a proof cannot be replayed across actions, batches, vaults, or changed
+decisions.
+
+Bootstrap is a trusted manual ceremony. Create an `sk-ssh-ed25519@openssh.com`
+or `sk-ecdsa-sha2-nistp256@openssh.com` key whose FIDO application is exactly
+`ssh:rem-human-approval-v1`, inspect its public-key fingerprint through a
+trusted channel, and enroll it with an explicitly selected signer binary:
+
+```sh
+rem approval enroll \
+  --public-key ~/.ssh/rem-approval.pub \
+  --confirm-fingerprint 'SHA256:...' \
+  --approval-key ~/.ssh/rem-approval \
+  --approval-signer /absolute/path/to/ssh-keygen
+rem approval status
+```
+
+If the signer needs external security-key middleware, also pass
+`--approval-sk-provider /absolute/path/to/provider`. Do an actual enrollment
+and signing capability test on the target machine. In particular, Apple's
+system OpenSSH may recognize security-key formats without shipping built-in
+FIDO middleware; use a trusted OpenSSH/libfido2 installation or an explicit
+provider when necessary. Signer and provider discovery through `PATH` is not
+trusted. Signature output is treated as untrusted bytes and verified in-process,
+but the executable and provider still run with the user's OS permissions; use
+only trusted, locally protected binaries and key paths.
+
+The same explicit signing options are required by human conflict operations:
+
+```sh
+rem conflict batch review <batch-id> \
+  --approval-key ~/.ssh/rem-approval \
+  --approval-signer /absolute/path/to/ssh-keygen
+rem conflict batch apply <batch-id> --approve <review-digest> \
+  --approval-key ~/.ssh/rem-approval \
+  --approval-signer /absolute/path/to/ssh-keygen
+```
+
+Rotate with authorization from the current key plus possession of the new key:
+
+```sh
+rem approval rotate \
+  --public-key ~/.ssh/rem-approval-next.pub \
+  --confirm-fingerprint 'SHA256:...' \
+  --current-key ~/.ssh/rem-approval \
+  --new-key ~/.ssh/rem-approval-next \
+  --approval-signer /absolute/path/to/ssh-keygen
+```
+
+Signing waits happen outside the vault transaction lock. After the security-key
+gesture, `rem` revalidates the exact trust epoch, subject, Git state, and
+Prepared vault state before it writes anything. There is no disable flag,
+proof-import path, verifier command, or configuration switch that can replace
+an enrolled anchor. Rotation is append-only and jointly authorized by the old
+and new keys; reachable Git history prevents rollback, key swapping, deletion,
+and late use of a historical key.
+
+The SSH security-key format, user-presence flag, and user-verification flag
+prove that the enrolled key authorized the exact challenge. They are not
+manufacturer attestation and do not by themselves prove that the key was
+hardware-backed. The manual fingerprint ceremony must therefore establish that
+the enrolled public key belongs to the intended physical authenticator. Never
+enroll a key or confirm a fingerprint supplied only by an untrusted agent.
 
 ## Local Installation
 
@@ -233,8 +319,37 @@ A critical hard delete requires both its hard-delete and critical tokens.
 Only one `rem` transaction may run against a vault at a time. A competing
 command fails without writing and reports `.rem/tx/active.lock`. If a crashed
 process leaves a lock or journal behind, run `rem recover`. Recovery validates
-the process owner, journal phase, original HEAD, exact commit trailer and parent
-before it rolls back or completes; do not remove transaction files manually.
+the process owner, journal phase, original HEAD, and the exact transaction-owned
+commit before it rolls back or completes. Transaction writes carry durable
+baseline and post-image fingerprints. If an editor, sync client, Git hook, or
+other writer diverges from both, `rem` leaves the external bytes in place and
+stores byte-exact baseline/transaction/external evidence under
+`.rem/recovery-conflicts/`; the journal remains until the conflict is resolved.
+Do not remove transaction or recovery-conflict files manually.
+
+The concurrent-writer transaction and crash-recovery guarantees are supported
+on Linux and macOS. On other operating systems, `rem` fails closed before a
+vault mutation because the required no-follow, descriptor-anchored namespace
+operations are not available through this implementation. These guarantees
+cover changes visible through the vault filesystem namespace: `rem` anchors
+parent directories and quarantines a matched entry with an atomic, no-clobber
+rename before replacing it. They cannot revoke a writable file descriptor that
+another process already holds. Instead of unlinking the moved inode, `rem`
+permanently gives it a private, descriptor-anchored name under
+`.rem/retained-quarantines/`. A later write through an already-open descriptor
+therefore remains reachable through that retained entry. The retained manifest
+records its original path and inode binding; its content fingerprint is only
+the state observed at retention time and may legitimately drift afterward.
+
+Retained quarantines are local evidence, are excluded from Git and snapshots,
+and are not active recovery conflicts by themselves. `rem doctor` reports their
+count and warns when retained content has changed or the evidence is unsafe.
+There is no automatic purge. Remove retained evidence only as an explicit
+manual maintenance decision after all non-cooperating writers have stopped and
+`rem doctor` reports no pending transaction or recovery conflict. Removing it
+earlier can destroy the last reachable name for a still-open inode. `rem` still
+cannot freeze another process or promise a point-in-time copy while that writer
+remains active.
 
 ### Explicit memory actions
 
@@ -283,9 +398,11 @@ terminal and an explicit choice for every item; blank input, piped input,
 blanket acceptance, and deferred unreviewed items remain unready. Intrinsic
 source risk and LLM-advisory risk are stored separately; their effective review
 order is `critical`, `uncertain`, then `normal`. Every tier follows the same
-per-item human rule. The TTY check is an interaction guard, not human
-authentication; agents must not synthesize a pseudo-terminal to impersonate the
-reviewer.
+per-item human rule. The TTY check remains an interaction guard, while the
+enrolled security-key proof authenticates the exact decision set. Both are
+required. Agents must not synthesize a pseudo-terminal, invoke the approval
+signer, touch the security key, or confirm an enrollment fingerprint on the
+human's behalf.
 
 Keep a recommendation manifest in a regular file outside the active vault so it
 cannot become unrelated transaction input. Remove it after import. Its complete
@@ -305,11 +422,13 @@ risk = "uncertain" # normal | uncertain | critical
 ```
 
 After review, `batch plan` prints every selected action and a SHA-256 review
-digest. `batch apply --approve <exact-digest>` revalidates every item before the
-first source write, applies the complete batch in one durable transaction and
-one Git commit, and is a no-op when the same applied digest is retried. Changed
-evidence, tags, members, decisions, or overlapping new conflicts invalidate the
-plan. Unrelated new conflicts stay queued for the next batch.
+digest. `batch apply --approve <exact-digest>` additionally requires a fresh,
+purpose-separated security-key proof, revalidates every item before the first
+source write, applies the complete batch in one durable transaction and one Git
+commit, and is a no-op without another key gesture when the same applied digest
+is retried. Changed evidence, tags, members, decisions, trust epoch, or
+overlapping new conflicts invalidate the approval. Unrelated new conflicts stay
+queued for the next batch.
 
 Before apply, a reviewer can correct an existing choice with
 `batch review <batch-id> --revisit <conflict-id-or-prefix>`. The prior human
@@ -336,6 +455,12 @@ is permanently ineligible for `delete --hard`. Every commit still reachable
 from the local refs is checked, so ledger tampering within retained reachable
 history fails strict rebuild and commit. Removing or rewriting all refs that
 retain that history is outside this local check's trust boundary.
+New decision and apply records use conflict-ledger v3 and must link one exact
+cryptographic approval proof. Existing applied v2 batches remain readable only
+when their exact IDs were frozen into the signed enrollment allowlist. A v2
+draft decision is visibly legacy-unanchored and must be reviewed again before
+application; touching it writes an append-only v3 revision rather than
+rewriting the legacy bytes.
 `rem conflict history [id]` reads this ledger without depending on SQLite.
 Legacy keep-both files that predate source references remain readable. If such a
 record cannot be tied to an applied batch with the exact accepted evidence,
@@ -429,6 +554,8 @@ cargo test --all-targets --locked --offline -- --test-threads=1
 bash tests/install.sh
 ```
 
-On Unix hosts with `expect` or util-linux `script` installed, `cargo test` also
-runs real PTY regressions for Configure and conflict review. A test reports a
-skip when its system PTY helper is unavailable.
+Conflict review and recovery regressions run through an embedded portable PTY
+driver on both Linux and macOS; missing PTY support is a test failure, not a
+silent pass. Configure TUI regressions require `expect` as well. The repository
+CI installs or checks that dependency and runs the full suite on both operating
+systems.

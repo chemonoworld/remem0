@@ -289,7 +289,7 @@ fn critical_direct_mutations_require_command_and_exact_id() {
         let editor = project.root.join("portable-test-editor.sh");
         fs::write(
             &editor,
-            "#!/bin/sh\nsed 's/CriticalEditOriginal/CriticalEditApproved/g' \"$1\" > \"$1.rem-edit\" || exit 1\nmv \"$1.rem-edit\" \"$1\"\n",
+            "#!/bin/sh\nsed 's/CriticalEditOriginal/CriticalEditApproved/g' \"$1\" > \"$1.rem-edit\" || exit 1\ncat \"$1.rem-edit\" > \"$1\" || exit 1\nrm \"$1.rem-edit\"\n",
         )
         .unwrap();
         let mut permissions = fs::metadata(&editor).unwrap().permissions();

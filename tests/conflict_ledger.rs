@@ -1,14 +1,24 @@
 #![cfg(unix)]
 
+mod support;
+
 use std::{
     fs,
-    io::Write,
     path::{Path, PathBuf},
-    process::{Command, Output, Stdio},
-    time::{SystemTime, UNIX_EPOCH},
+    process::{Command, Output},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use sha2::{Digest, Sha256};
+use support::{
+    approval::{TestApprovalSigner, run_signer_process_if_requested},
+    pty::{PtyCommand, run_lines},
+};
+
+#[test]
+fn approval_signer_process() {
+    run_signer_process_if_requested();
+}
 
 struct TempProject {
     root: PathBuf,
@@ -52,6 +62,7 @@ impl TempProject {
             "--storage",
             "local",
         ]);
+        self.rem_ok_owned(TestApprovalSigner::ensure_in(&self.root).enroll_args());
         self.assert_git_clean();
     }
 
@@ -77,6 +88,20 @@ impl TempProject {
         String::from_utf8(output.stdout).unwrap()
     }
 
+    fn rem_ok_owned(&self, args: Vec<String>) -> String {
+        let borrowed = args.iter().map(String::as_str).collect::<Vec<_>>();
+        self.rem_ok(&borrowed)
+    }
+
+    fn rem_ok_with_approval(&self, args: &[&str]) -> String {
+        let mut owned = args
+            .iter()
+            .map(|arg| (*arg).to_string())
+            .collect::<Vec<_>>();
+        owned.extend(TestApprovalSigner::ensure_in(&self.root).signing_args());
+        self.rem_ok_owned(owned)
+    }
+
     fn git_ok(&self, args: &[&str]) -> String {
         let output = Command::new("git")
             .arg("-C")
@@ -95,62 +120,51 @@ impl TempProject {
     }
 
     fn review_in_pty(&self, batch_id: &str, choice: &str) -> Output {
-        let mut child = Command::new("script")
+        let mut command = PtyCommand::new(env!("CARGO_BIN_EXE_rem"));
+        command
             .args([
-                "--quiet",
-                "--return",
-                "--echo",
+                "--color",
                 "never",
-                "--command",
-                "exec \"$REM_LEDGER_BIN\" --color never conflict batch review \"$BATCH_ID\" --reviewer fixture-human",
-                "/dev/null",
+                "conflict",
+                "batch",
+                "review",
+                batch_id,
+                "--reviewer",
+                "fixture-human",
             ])
             .env("REM_HOME", &self.rem_home)
-            .env("REM_LEDGER_BIN", env!("CARGO_BIN_EXE_rem"))
-            .env("BATCH_ID", batch_id)
             .env_remove("NO_COLOR")
             .env_remove("CLICOLOR")
             .env_remove("CLICOLOR_FORCE")
             .env_remove("FORCE_COLOR")
-            .current_dir(&self.root)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        writeln!(child.stdin.as_mut().unwrap(), "{choice}").unwrap();
-        drop(child.stdin.take());
-        child.wait_with_output().unwrap()
+            .current_dir(&self.root);
+        command.args(TestApprovalSigner::ensure_in(&self.root).signing_args());
+        run_lines(command, [choice], Duration::from_secs(30))
     }
 
     fn revisit_in_pty(&self, batch_id: &str, conflict_id: &str, choice: &str) -> Output {
-        let mut child = Command::new("script")
+        let mut command = PtyCommand::new(env!("CARGO_BIN_EXE_rem"));
+        command
             .args([
-                "--quiet",
-                "--return",
-                "--echo",
+                "--color",
                 "never",
-                "--command",
-                "exec \"$REM_LEDGER_BIN\" --color never conflict batch review \"$BATCH_ID\" --reviewer fixture-human --revisit \"$CONFLICT_ID\"",
-                "/dev/null",
+                "conflict",
+                "batch",
+                "review",
+                batch_id,
+                "--reviewer",
+                "fixture-human",
+                "--revisit",
+                conflict_id,
             ])
             .env("REM_HOME", &self.rem_home)
-            .env("REM_LEDGER_BIN", env!("CARGO_BIN_EXE_rem"))
-            .env("BATCH_ID", batch_id)
-            .env("CONFLICT_ID", conflict_id)
             .env_remove("NO_COLOR")
             .env_remove("CLICOLOR")
             .env_remove("CLICOLOR_FORCE")
             .env_remove("FORCE_COLOR")
-            .current_dir(&self.root)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        writeln!(child.stdin.as_mut().unwrap(), "{choice}").unwrap();
-        drop(child.stdin.take());
-        child.wait_with_output().unwrap()
+            .current_dir(&self.root);
+        command.args(TestApprovalSigner::ensure_in(&self.root).signing_args());
+        run_lines(command, [choice], Duration::from_secs(30))
     }
 
     fn head(&self) -> String {
@@ -228,7 +242,7 @@ impl AppliedFixture {
         );
         let plan = project.rem_ok(&["conflict", "batch", "plan", &batch_id]);
         let digest = scalar(&plan, "review_digest");
-        let applied = project.rem_ok(&[
+        let applied = project.rem_ok_with_approval(&[
             "conflict",
             "batch",
             "apply",
@@ -272,10 +286,6 @@ impl AppliedFixture {
 
 #[test]
 fn tracked_history_modification_and_deletion_are_rejected_atomically() {
-    if !pty_driver_is_available() {
-        eprintln!("skipping conflict ledger PTY test because util-linux script is unavailable");
-        return;
-    }
     let fixture = AppliedFixture::new("tracked-history");
     let project = &fixture.project;
     let history = &fixture.history_files[0];
@@ -304,10 +314,6 @@ fn tracked_history_modification_and_deletion_are_rejected_atomically() {
 
 #[test]
 fn reachable_git_history_detects_a_committed_history_and_source_deletion() {
-    if !pty_driver_is_available() {
-        eprintln!("skipping conflict ledger PTY test because util-linux script is unavailable");
-        return;
-    }
     let fixture = AppliedFixture::new("reachable-history");
     let project = &fixture.project;
     let history_relative = project.relative(&fixture.history_files[0]);
@@ -350,10 +356,6 @@ fn reachable_git_history_detects_a_committed_history_and_source_deletion() {
 
 #[test]
 fn missing_batch_records_and_forged_human_fields_fail_strict_reindex() {
-    if !pty_driver_is_available() {
-        eprintln!("skipping conflict ledger PTY test because util-linux script is unavailable");
-        return;
-    }
     let fixture = AppliedFixture::new("batch-links");
     let project = &fixture.project;
 
@@ -397,10 +399,6 @@ fn missing_batch_records_and_forged_human_fields_fail_strict_reindex() {
 
 #[test]
 fn content_addressed_history_wrong_name_rename_and_tamper_are_rejected() {
-    if !pty_driver_is_available() {
-        eprintln!("skipping conflict ledger PTY test because util-linux script is unavailable");
-        return;
-    }
     let fixture = AppliedFixture::new("content-address");
     let project = &fixture.project;
     let history = &fixture.history_files[0];
@@ -440,10 +438,6 @@ fn content_addressed_history_wrong_name_rename_and_tamper_are_rejected() {
 
 #[test]
 fn exact_approval_cannot_hard_delete_a_ledger_protected_source() {
-    if !pty_driver_is_available() {
-        eprintln!("skipping conflict ledger PTY test because util-linux script is unavailable");
-        return;
-    }
     let fixture = AppliedFixture::new("protected-delete");
     let project = &fixture.project;
     let protected_id = &fixture.source_ids[0];
@@ -472,10 +466,6 @@ fn exact_approval_cannot_hard_delete_a_ledger_protected_source() {
 
 #[test]
 fn forged_second_applied_event_cannot_whitelist_an_arbitrary_post_body_hash() {
-    if !pty_driver_is_available() {
-        eprintln!("skipping conflict ledger PTY test because util-linux script is unavailable");
-        return;
-    }
     let fixture = AppliedFixture::new("forged-applied-whitelist");
     let project = &fixture.project;
     let source_id = &fixture.source_ids[0];
@@ -515,10 +505,6 @@ fn forged_second_applied_event_cannot_whitelist_an_arbitrary_post_body_hash() {
 
 #[test]
 fn replayed_or_forged_human_revision_metadata_fails_closed() {
-    if !pty_driver_is_available() {
-        eprintln!("skipping conflict ledger PTY test because util-linux script is unavailable");
-        return;
-    }
     let project = TempProject::new("human-revision-forgery");
     project.init();
     let body = "# Revisable source pair\nHuman revision history must remain strictly ordered.";
@@ -761,13 +747,6 @@ fn create_human_reviewed_draft(project: &TempProject) -> PathBuf {
         .join(batch_id)
         .join("items")
         .join(format!("{conflict_id}.md"))
-}
-
-fn pty_driver_is_available() -> bool {
-    Command::new("script")
-        .arg("--version")
-        .output()
-        .is_ok_and(|output| output.status.success())
 }
 
 fn added_id(output: &str) -> String {

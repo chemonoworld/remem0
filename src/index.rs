@@ -10,10 +10,26 @@ use color_eyre::eyre::{Result, WrapErr};
 use rusqlite::{Connection, params};
 
 use crate::{
-    conflict, conflict_batch, git_history, memory, search, semantic, vector, workspace::Workspace,
+    approval_ledger, conflict, conflict_batch, git_history, memory, search, semantic, transaction,
+    vector, workspace::Workspace,
 };
 
 pub fn rebuild_to_path(workspace: &Workspace, index_path: &Path) -> Result<RebuildReport> {
+    rebuild_to_path_inner(workspace, index_path, true)
+}
+
+pub fn rebuild_conflicts_to_path(
+    workspace: &Workspace,
+    index_path: &Path,
+) -> Result<RebuildReport> {
+    rebuild_to_path_inner(workspace, index_path, false)
+}
+
+fn rebuild_to_path_inner(
+    workspace: &Workspace,
+    index_path: &Path,
+    include_ledger_and_history: bool,
+) -> Result<RebuildReport> {
     if let Some(parent) = index_path.parent() {
         fs::create_dir_all(parent)
             .wrap_err_with(|| format!("failed to create {}", parent.display()))?;
@@ -30,8 +46,36 @@ pub fn rebuild_to_path(workspace: &Workspace, index_path: &Path) -> Result<Rebui
     let mut diagnostics = 0usize;
     let mut winners = BTreeMap::<String, memory::Memory>::new();
     for path in memory::memory_paths(workspace, true)? {
-        match fs::symlink_metadata(&path) {
-            Ok(metadata) if metadata.file_type().is_symlink() => {
+        match transaction::transaction_path_entry(&path)? {
+            transaction::TransactionPathEntry::Live => match fs::symlink_metadata(&path) {
+                Ok(metadata) if metadata.file_type().is_symlink() => {
+                    insert_diagnostic(
+                        &conn,
+                        path.display().to_string(),
+                        "error",
+                        "memory file must be a regular vault file, not a symlink".to_string(),
+                    )?;
+                    diagnostics += 1;
+                    continue;
+                }
+                Ok(metadata) if metadata.is_file() => {}
+                Ok(_) => {
+                    insert_diagnostic(
+                        &conn,
+                        path.display().to_string(),
+                        "error",
+                        "memory path must be a regular file".to_string(),
+                    )?;
+                    diagnostics += 1;
+                    continue;
+                }
+                Err(err) => {
+                    insert_diagnostic(&conn, path.display().to_string(), "error", err.to_string())?;
+                    diagnostics += 1;
+                    continue;
+                }
+            },
+            transaction::TransactionPathEntry::Symlink { .. } => {
                 insert_diagnostic(
                     &conn,
                     path.display().to_string(),
@@ -41,9 +85,15 @@ pub fn rebuild_to_path(workspace: &Workspace, index_path: &Path) -> Result<Rebui
                 diagnostics += 1;
                 continue;
             }
-            Ok(_) => {}
-            Err(err) => {
-                insert_diagnostic(&conn, path.display().to_string(), "error", err.to_string())?;
+            transaction::TransactionPathEntry::Regular { .. } => {}
+            transaction::TransactionPathEntry::Absent
+            | transaction::TransactionPathEntry::Directory => {
+                insert_diagnostic(
+                    &conn,
+                    path.display().to_string(),
+                    "error",
+                    "memory path must be a regular file".to_string(),
+                )?;
                 diagnostics += 1;
                 continue;
             }
@@ -139,16 +189,35 @@ pub fn rebuild_to_path(workspace: &Workspace, index_path: &Path) -> Result<Rebui
         diagnostics += 1;
         insert_diagnostic(&conn, diagnostic.path, "error", diagnostic.message)?;
     }
-    for diagnostic in
-        conflict_batch::validate_ledger(workspace, &indexed_memories, &extractions, &conflicts)
-    {
-        diagnostics += 1;
-        insert_diagnostic(&conn, diagnostic.path, "error", diagnostic.message)?;
+    if include_ledger_and_history {
+        for diagnostic in
+            conflict_batch::validate_ledger(workspace, &indexed_memories, &extractions, &conflicts)
+        {
+            diagnostics += 1;
+            insert_diagnostic(&conn, diagnostic.path, "error", diagnostic.message)?;
+        }
+        if let Err(error) = approval_ledger::load_validated(workspace) {
+            diagnostics += 1;
+            insert_diagnostic(
+                &conn,
+                workspace.approvals_dir().display().to_string(),
+                "error",
+                format!("human-approval trust is invalid: {error:#}"),
+            )?;
+        }
     }
     conflict::insert_conflicts(&conn, &conflicts)?;
     let (semantic_entities, semantic_episodes, semantic_facts) = semantic::fact_counts(&conn)?;
     let semantic_conflicts = conflict::count(&conn)?;
-    let device_history = git_history::rebuild(&conn, workspace)?;
+    let device_history = if include_ledger_and_history {
+        git_history::rebuild(&conn, workspace)?
+    } else {
+        git_history::DeviceHistoryInfo {
+            commits: 0,
+            devices: 0,
+            undefined_commits: 0,
+        }
+    };
 
     Ok(RebuildReport {
         indexed,

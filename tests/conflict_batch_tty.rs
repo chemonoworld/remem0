@@ -1,12 +1,23 @@
 #![cfg(unix)]
 
+mod support;
+
 use std::{
     fs,
-    io::Write,
     path::{Path, PathBuf},
-    process::{Command, Output, Stdio},
-    time::{SystemTime, UNIX_EPOCH},
+    process::{Command, Output},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
+
+use support::{
+    approval::{TestApprovalSigner, run_signer_process_if_requested},
+    pty::{PtyCommand, run_lines},
+};
+
+#[test]
+fn approval_signer_process() {
+    run_signer_process_if_requested();
+}
 
 struct TempProject {
     root: PathBuf,
@@ -50,6 +61,7 @@ impl TempProject {
             "--storage",
             "local",
         ]);
+        self.rem_ok_owned(TestApprovalSigner::ensure_in(&self.root).enroll_args());
         self.assert_git_clean();
     }
 
@@ -75,6 +87,20 @@ impl TempProject {
         String::from_utf8(output.stdout).unwrap()
     }
 
+    fn rem_ok_owned(&self, args: Vec<String>) -> String {
+        let borrowed = args.iter().map(String::as_str).collect::<Vec<_>>();
+        self.rem_ok(&borrowed)
+    }
+
+    fn rem_ok_with_approval(&self, args: &[&str]) -> String {
+        let mut owned = args
+            .iter()
+            .map(|arg| (*arg).to_string())
+            .collect::<Vec<_>>();
+        owned.extend(TestApprovalSigner::ensure_in(&self.root).signing_args());
+        self.rem_ok_owned(owned)
+    }
+
     fn rem_err(&self, args: &[&str]) -> String {
         let output = self.rem(args);
         assert!(
@@ -95,45 +121,33 @@ impl TempProject {
         revisit: Option<&str>,
         choices: &[String],
     ) -> Output {
-        // util-linux `script` places both child streams on a real pseudo-terminal.
-        // Preloaded lines remain queued by the terminal until each explicit prompt reads one.
-        let command = if revisit.is_some() {
-            "exec \"$REM_BATCH_BIN\" --color never conflict batch review \"$BATCH_ID\" --reviewer fixture-human --revisit \"$REVISIT\""
-        } else {
-            "exec \"$REM_BATCH_BIN\" --color never conflict batch review \"$BATCH_ID\" --reviewer fixture-human"
-        };
-        let mut child = Command::new("script")
+        let mut command = PtyCommand::new(env!("CARGO_BIN_EXE_rem"));
+        command
             .args([
-                "--quiet",
-                "--return",
-                "--echo",
+                "--color",
                 "never",
-                "--command",
-                command,
-                "/dev/null",
+                "conflict",
+                "batch",
+                "review",
+                batch_id,
+                "--reviewer",
+                "fixture-human",
             ])
             .env("REM_HOME", &self.rem_home)
-            .env("REM_BATCH_BIN", env!("CARGO_BIN_EXE_rem"))
-            .env("BATCH_ID", batch_id)
-            .env("REVISIT", revisit.unwrap_or_default())
             .env_remove("NO_COLOR")
             .env_remove("CLICOLOR")
             .env_remove("CLICOLOR_FORCE")
             .env_remove("FORCE_COLOR")
-            .current_dir(&self.root)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        {
-            let stdin = child.stdin.as_mut().unwrap();
-            for choice in choices {
-                writeln!(stdin, "{choice}").unwrap();
-            }
+            .current_dir(&self.root);
+        if let Some(revisit) = revisit {
+            command.args(["--revisit", revisit]);
         }
-        drop(child.stdin.take());
-        child.wait_with_output().unwrap()
+        command.args(TestApprovalSigner::ensure_in(&self.root).signing_args());
+        run_lines(
+            command,
+            choices.iter().map(String::as_str),
+            Duration::from_secs(30),
+        )
     }
 
     fn git_ok(&self, args: &[&str]) -> String {
@@ -239,11 +253,6 @@ impl CommandFailureSnapshot {
 
 #[test]
 fn human_reviews_each_item_then_one_digest_applies_once_and_preserves_sources() {
-    if !pty_driver_is_available() {
-        eprintln!("skipping conflict batch PTY test because util-linux script is not installed");
-        return;
-    }
-
     let project = TempProject::new("review-apply");
     project.init();
 
@@ -485,7 +494,7 @@ fn human_reviews_each_item_then_one_digest_applies_once_and_preserves_sources() 
 
     let head_before_apply = project.head();
     let commits_before_apply = project.commit_count();
-    let applied = project.rem_ok(&[
+    let applied = project.rem_ok_with_approval(&[
         "conflict",
         "batch",
         "apply",
@@ -696,11 +705,6 @@ fn human_reviews_each_item_then_one_digest_applies_once_and_preserves_sources() 
 
 #[test]
 fn applied_keep_memory_rejects_conflict_free_winner_loser_inversion_without_side_effects() {
-    if !pty_driver_is_available() {
-        eprintln!("skipping conflict batch PTY test because util-linux script is not installed");
-        return;
-    }
-
     let project = TempProject::new("applied-memory-inversion");
     project.init();
 
@@ -721,7 +725,7 @@ fn applied_keep_memory_rejects_conflict_free_winner_loser_inversion_without_side
     let status = project.rem_ok(&["conflict", "batch", "status", &batch_id]);
     let digest = scalar(&status, "review_digest");
     assert_strong_digest(&digest, "review");
-    let applied = project.rem_ok(&[
+    let applied = project.rem_ok_with_approval(&[
         "conflict",
         "batch",
         "apply",
@@ -797,11 +801,6 @@ fn applied_keep_memory_rejects_conflict_free_winner_loser_inversion_without_side
 
 #[test]
 fn applied_temporal_resolution_rejects_conflict_free_fact_inversion_without_side_effects() {
-    if !pty_driver_is_available() {
-        eprintln!("skipping conflict batch PTY test because util-linux script is not installed");
-        return;
-    }
-
     let project = TempProject::new("applied-fact-inversion");
     project.init();
 
@@ -838,7 +837,7 @@ fn applied_temporal_resolution_rejects_conflict_free_fact_inversion_without_side
     let status = project.rem_ok(&["conflict", "batch", "status", &batch_id]);
     let digest = scalar(&status, "review_digest");
     assert_strong_digest(&digest, "review");
-    let applied = project.rem_ok(&[
+    let applied = project.rem_ok_with_approval(&[
         "conflict",
         "batch",
         "apply",
@@ -899,13 +898,6 @@ fn applied_temporal_resolution_rejects_conflict_free_fact_inversion_without_side
     // The assertion above is about identity, not just cardinality: the competing fact
     // selected by the hostile inversion is the exact original competing fact.
     assert_ne!(competing_fact, kept_fact);
-}
-
-fn pty_driver_is_available() -> bool {
-    Command::new("script")
-        .arg("--version")
-        .output()
-        .is_ok_and(|output| output.status.success())
 }
 
 fn added_id(output: &str) -> String {

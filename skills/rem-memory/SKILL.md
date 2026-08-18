@@ -74,26 +74,40 @@ record a human decision, or approve application on the user's behalf.
    remove it after import. The top level requires `version = 1`, `batch_id`, and
    `recommended_by`; risk is `normal`, `uncertain`, or `critical`.
    Recommendations are advisory and do not make a batch ready.
-4. Ask the user to run `rem conflict batch review <batch-id>` in a real terminal.
-   Every item requires an explicit choice. Blank input, blanket acceptance,
-   piped input, automation, and `defer` cannot complete the batch.
-   Do not run review yourself through `expect`, `script`, a pseudo-TTY, or any
-   other automation. The CLI TTY check is an interaction guard, not proof of a
-   human operator.
-5. After the user finishes, run `rem conflict batch status <batch-id>` and
+4. Run `rem approval status`. If no anchor is enrolled, stop and ask the user
+   to perform the trusted manual `rem approval enroll` ceremony described in
+   the project README. Never enroll or rotate a key, choose a signer/provider,
+   confirm a fingerprint, invoke the approval signer, or touch the security key
+   for the user. An agent-supplied key or fingerprint is not a trust root.
+5. Ask the user to run the following in a real terminal, filling in paths to
+   their already-enrolled authenticator and trusted signer:
+   `rem conflict batch review <batch-id> --approval-key <key-path>
+   --approval-signer <absolute-signer-path>`. If required by their trusted
+   installation, they may also add `--approval-sk-provider
+   <absolute-provider-path>`. Every item requires an explicit choice and a
+   physical user-presence/user-verification gesture. Blank input, blanket
+   acceptance, piped input, automation, and `defer` cannot complete the batch.
+   Do not run review through `expect`, `script`, a pseudo-TTY, or any other
+   automation. TTY is only the interaction boundary; the external capability
+   belongs to the human.
+6. After the user finishes, run `rem conflict batch status <batch-id>` and
    `rem conflict batch plan <batch-id>`. If any item is unreviewed or stale,
-   stop. Quote the exact `review_digest` and the planned decisions to the user.
-6. Run `rem conflict batch apply <batch-id> --approve <review-digest>` only
-   after the user explicitly approves that exact digest. One valid approval
-   applies the completely reviewed batch in one transaction and one Git commit.
-   A changed decision or evidence requires a new digest and new approval.
-7. Verify with `rem conflict batch status`, `rem conflict history`, `rem doctor`,
-   and Git status. Archived duplicate bodies and temporally closed claims must
-   remain addressable.
+   stop. Quote the exact `review_digest` and planned decisions to the user.
+7. Give the user the exact command
+   `rem conflict batch apply <batch-id> --approve <review-digest>
+   --approval-key <key-path> --approval-signer <absolute-signer-path>` and ask
+   them to execute it directly with their authenticator. Do not execute apply
+   or supply the signing options yourself. A fresh, purpose-separated proof is
+   required; a changed decision, evidence, or trust epoch requires a new proof.
+8. After the user reports completion, verify with `rem conflict batch status`,
+   `rem conflict history`, `rem doctor`, and Git status. Archived duplicate
+   bodies and temporally closed claims must remain addressable.
 
 `rem conflict accept` and `rem conflict resolve` are interactive compatibility
-wrappers that only stage one human decision. They do not change source memories
-and never bypass `batch plan` plus exact-digest `batch apply`.
+wrappers that stage one human decision and require the same human-owned signing
+capability. The user, not the agent, must execute them. They do not change
+source memories and never bypass `batch plan` plus a separately signed,
+exact-digest `batch apply`.
 
 If the reviewer needs to correct a staged choice, ask them to run
 `rem conflict batch review <batch-id> --revisit <conflict-id-or-prefix>`. Never
@@ -104,11 +118,22 @@ revision produces a new digest. A deferred revisit keeps the prior decision.
 
 - Use `rem rebuild` when `rem doctor` or an indexed search reports a missing,
   stale, or corrupt cache. Re-run the failed read and `rem doctor` afterward.
-- Never edit `.rem/cache/` or `.rem/tx/` directly.
+- Never edit `.rem/cache/`, `.rem/tx/`, `.rem/recovery-conflicts/`, or
+  `.rem/retained-quarantines/` directly.
 - If `rem` reports a pending journal or lock after interruption, run
   `rem recover`. Do not remove locks, reset Git, or edit a journal manually;
-  recovery verifies the exact transaction owner, commit trailer, parent, and
-  phase before rollback or completion.
+  recovery verifies the exact transaction owner, journaled commit ID, parent,
+  and phase before rollback or completion. If recovery reports a concurrent
+  writer conflict, leave the external worktree bytes and retained journal in
+  place. Inspect the byte-exact baseline/transaction/external evidence path
+  reported under `.rem/recovery-conflicts/`, and ask the user how to reconcile
+  it; never stage or delete that evidence automatically.
+- `.rem/retained-quarantines/` permanently names replaced inodes so writes
+  through descriptors opened before a mutation remain reachable. These entries
+  are local evidence, not ordinary active conflicts, and are never purged by
+  `rem`. Use `rem doctor` to inspect their count or drift. Purge them only after
+  an explicit user decision, after all external writers have stopped, and when
+  no transaction journal or recovery conflict remains.
 - Use `rem commit --dry-run` before committing manual Markdown edits. Do not run
   a real `rem commit` without authorization to include or restore external
   changes.

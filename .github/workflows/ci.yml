@@ -1,0 +1,57 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: verify (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - ubuntu-latest
+          - macos-latest
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v6
+
+      - name: Select stable Rust with quality components
+        run: |
+          rustup update stable --no-self-update
+          rustup default stable
+          rustup component add rustfmt clippy
+
+      - name: Install Configure TUI test dependency on Linux
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes expect
+
+      - name: Require Configure TUI test dependency
+        run: command -v expect
+
+      - name: Fetch locked dependencies
+        run: cargo fetch --locked
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Check all targets offline
+        run: cargo check --all-targets --locked --offline
+
+      - name: Lint all targets offline
+        run: cargo clippy --all-targets --locked --offline -- -D warnings
+
+      - name: Run all tests offline
+        run: cargo test --all-targets --locked --offline -- --test-threads=1
+
+      - name: Test installer
+        shell: bash
+        run: bash tests/install.sh

@@ -1,13 +1,24 @@
 #![cfg(unix)]
 
+mod support;
+
 use std::{
     collections::BTreeMap,
     fs,
-    io::Write,
     path::{Path, PathBuf},
-    process::{Command, Output, Stdio},
-    time::{SystemTime, UNIX_EPOCH},
+    process::{Command, Output},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
+
+use support::{
+    approval::{TestApprovalSigner, run_signer_process_if_requested},
+    pty::{PtyCommand, run_lines},
+};
+
+#[test]
+fn approval_signer_process() {
+    run_signer_process_if_requested();
+}
 
 struct TempProject {
     root: PathBuf,
@@ -51,6 +62,7 @@ impl TempProject {
             "--storage",
             "local",
         ]);
+        self.rem_ok_owned(TestApprovalSigner::ensure_in(&self.root).enroll_args());
         self.assert_git_clean();
     }
 
@@ -76,6 +88,20 @@ impl TempProject {
         String::from_utf8(output.stdout).unwrap()
     }
 
+    fn rem_ok_owned(&self, args: Vec<String>) -> String {
+        let borrowed = args.iter().map(String::as_str).collect::<Vec<_>>();
+        self.rem_ok(&borrowed)
+    }
+
+    fn rem_ok_with_approval(&self, args: &[&str]) -> String {
+        let mut owned = args
+            .iter()
+            .map(|arg| (*arg).to_string())
+            .collect::<Vec<_>>();
+        owned.extend(TestApprovalSigner::ensure_in(&self.root).signing_args());
+        self.rem_ok_owned(owned)
+    }
+
     fn rem_err(&self, args: &[&str]) -> String {
         let output = self.rem(args);
         assert!(
@@ -87,45 +113,29 @@ impl TempProject {
     }
 
     fn review_in_pty(&self, batch_id: &str, revisit: Option<&str>, choices: &[&str]) -> Output {
-        // util-linux `script` gives both child streams a genuine terminal. Quoted
-        // environment variables keep content-addressed selectors out of the shell source.
-        let command = if revisit.is_some() {
-            "exec \"$REM_BATCH_BIN\" --color never conflict batch review \"$BATCH_ID\" --reviewer snapshot-human --revisit \"$REVISIT\""
-        } else {
-            "exec \"$REM_BATCH_BIN\" --color never conflict batch review \"$BATCH_ID\" --reviewer snapshot-human"
-        };
-        let mut child = Command::new("script")
+        let mut command = PtyCommand::new(env!("CARGO_BIN_EXE_rem"));
+        command
             .args([
-                "--quiet",
-                "--return",
-                "--echo",
+                "--color",
                 "never",
-                "--command",
-                command,
-                "/dev/null",
+                "conflict",
+                "batch",
+                "review",
+                batch_id,
+                "--reviewer",
+                "snapshot-human",
             ])
             .env("REM_HOME", &self.rem_home)
-            .env("REM_BATCH_BIN", env!("CARGO_BIN_EXE_rem"))
-            .env("BATCH_ID", batch_id)
-            .env("REVISIT", revisit.unwrap_or_default())
             .env_remove("NO_COLOR")
             .env_remove("CLICOLOR")
             .env_remove("CLICOLOR_FORCE")
             .env_remove("FORCE_COLOR")
-            .current_dir(&self.root)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        {
-            let stdin = child.stdin.as_mut().unwrap();
-            for choice in choices {
-                writeln!(stdin, "{choice}").unwrap();
-            }
+            .current_dir(&self.root);
+        if let Some(revisit) = revisit {
+            command.args(["--revisit", revisit]);
         }
-        drop(child.stdin.take());
-        child.wait_with_output().unwrap()
+        command.args(TestApprovalSigner::ensure_in(&self.root).signing_args());
+        run_lines(command, choices.iter().copied(), Duration::from_secs(30))
     }
 
     fn git_ok(&self, args: &[&str]) -> String {
@@ -231,11 +241,6 @@ impl VaultSnapshot {
 
 #[test]
 fn unrelated_conflict_after_snapshot_stays_in_the_next_queue_and_does_not_block_apply() {
-    if !pty_driver_is_available() {
-        eprintln!("skipping snapshot edge test because util-linux script is unavailable");
-        return;
-    }
-
     let project = TempProject::new("unrelated-next-queue");
     project.init();
 
@@ -270,7 +275,7 @@ fn unrelated_conflict_after_snapshot_stays_in_the_next_queue_and_does_not_block_
     assert!(!plan.contains(&later_conflict), "{plan}");
     let digest = scalar(&plan, "review_digest");
 
-    let applied = project.rem_ok(&[
+    let applied = project.rem_ok_with_approval(&[
         "conflict",
         "batch",
         "apply",
@@ -316,11 +321,6 @@ fn unrelated_conflict_after_snapshot_stays_in_the_next_queue_and_does_not_block_
 
 #[test]
 fn tagged_third_member_changes_evidence_and_stales_a_ready_batch_without_writes() {
-    if !pty_driver_is_available() {
-        eprintln!("skipping snapshot edge test because util-linux script is unavailable");
-        return;
-    }
-
     let project = TempProject::new("tagged-third-member");
     project.init();
     let body = "# Three-way duplicate\nA late member must invalidate frozen evidence.";
@@ -347,11 +347,6 @@ fn tagged_third_member_changes_evidence_and_stales_a_ready_batch_without_writes(
 
 #[test]
 fn tag_overridden_superseding_member_stales_frozen_membership_without_writes() {
-    if !pty_driver_is_available() {
-        eprintln!("skipping snapshot edge test because util-linux script is unavailable");
-        return;
-    }
-
     let project = TempProject::new("tagged-replacement-member");
     project.init();
     let body = "# Stable canonical body\nOnly a new tagged member may replace one source.";
@@ -394,11 +389,6 @@ fn tag_overridden_superseding_member_stales_frozen_membership_without_writes() {
 
 #[test]
 fn disappeared_conflict_is_obsolete_and_stale_without_losing_archived_source_bytes() {
-    if !pty_driver_is_available() {
-        eprintln!("skipping snapshot edge test because util-linux script is unavailable");
-        return;
-    }
-
     let project = TempProject::new("disappeared-conflict");
     project.init();
     let body = "# Obsolete duplicate\nArchiving one side removes the current conflict.";
@@ -435,11 +425,6 @@ fn disappeared_conflict_is_obsolete_and_stale_without_losing_archived_source_byt
 
 #[test]
 fn ambiguous_revisit_selector_is_rejected_before_any_human_decision_is_written() {
-    if !pty_driver_is_available() {
-        eprintln!("skipping snapshot edge test because util-linux script is unavailable");
-        return;
-    }
-
     let project = TempProject::new("ambiguous-revisit");
     project.init();
     let first = "# First ambiguity\nTwo copies.";
@@ -475,11 +460,6 @@ fn ambiguous_revisit_selector_is_rejected_before_any_human_decision_is_written()
 
 #[test]
 fn direct_tag_only_source_drift_is_reported_as_stale_and_never_mutated_by_batch_commands() {
-    if !pty_driver_is_available() {
-        eprintln!("skipping snapshot edge test because util-linux script is unavailable");
-        return;
-    }
-
     let project = TempProject::new("direct-tag-only-drift");
     project.init();
     let body = "# Tag-only drift\nThe canonical body and source identity remain unchanged.";
@@ -592,13 +572,6 @@ fn snapshot_tree(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
         }
     }
     snapshot
-}
-
-fn pty_driver_is_available() -> bool {
-    Command::new("script")
-        .arg("--version")
-        .output()
-        .is_ok_and(|output| output.status.success())
 }
 
 fn assert_command_succeeded(output: &Output, action: &str) {
