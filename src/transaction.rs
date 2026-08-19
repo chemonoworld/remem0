@@ -3190,7 +3190,7 @@ pub fn git_status(root: &Path) -> Result<Vec<GitStatusEntry>> {
         return Err(git_error("git status", &output));
     }
 
-    Ok(parse_status_z(&output.stdout)
+    let mut entries = parse_status_z(&output.stdout)
         .into_iter()
         .filter(|entry| {
             !is_excluded_relative_str(&entry.path)
@@ -3199,7 +3199,51 @@ pub fn git_status(root: &Path) -> Result<Vec<GitStatusEntry>> {
                     .as_deref()
                     .is_none_or(|path| !is_excluded_relative_str(path))
         })
-        .collect())
+        .collect::<Vec<_>>();
+
+    // Git's porcelain status codes are stable in principle, but the exact
+    // unmerged presentation has differed across Git/platform combinations.
+    // Cross-check the index's authoritative unmerged path list so a merge
+    // conflict can never fall through to an external-change accept path.
+    let unmerged = git_command::in_repository(root)
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        // `ls-files -u` reads the index's unmerged stages directly and does
+        // not perform the platform-dependent worktree refresh that `git
+        // diff --diff-filter=U` may trigger.
+        .args(["ls-files", "-u", "-z"])
+        .output()
+        .wrap_err("failed to inspect unmerged Git paths")?;
+    if !unmerged.status.success() {
+        return Err(git_error("git ls-files unmerged paths", &unmerged));
+    }
+    let unmerged_paths = unmerged
+        .stdout
+        .split(|byte| *byte == 0)
+        .filter(|path| !path.is_empty())
+        .filter_map(|entry| {
+            // `ls-files -u -z` emits `<mode> <object> <stage>\t<path>`.
+            // Keep only the path; malformed records are ignored here and
+            // remain visible through the normal porcelain status parser.
+            std::str::from_utf8(entry)
+                .ok()
+                .and_then(|record| record.split_once('\t'))
+                .map(|(_, path)| path.to_string())
+        })
+        .filter(|path| !is_excluded_relative_str(path))
+        .collect::<BTreeSet<_>>();
+    for path in unmerged_paths {
+        if !entries
+            .iter()
+            .any(|entry| entry.is_unmerged() && entry.path == path)
+        {
+            entries.push(GitStatusEntry {
+                code: "UU".to_string(),
+                path,
+                original_path: None,
+            });
+        }
+    }
+    Ok(entries)
 }
 
 pub fn is_github_or_gitlab_remote(remote: &str) -> bool {
@@ -3365,7 +3409,8 @@ fn validate_external_resolution(
         ));
     }
     let confirmed = capture_approved_baseline(root)?;
-    if confirmed != resolved || git_status(root)? != remaining {
+    let confirmed_status = git_status(root)?;
+    if confirmed != resolved || confirmed_status != remaining {
         return Err(eyre!(
             "vault or Git state changed after external-change resolution"
         ));
@@ -5666,6 +5711,16 @@ fn stat_identity_equal(left: &libc::stat, right: &libc::stat) -> bool {
         && left.st_ctime_nsec == right.st_ctime_nsec
 }
 
+#[cfg(target_os = "linux")]
+fn stat_device_id(value: libc::dev_t) -> u64 {
+    value
+}
+
+#[cfg(target_os = "macos")]
+fn stat_device_id(value: libc::dev_t) -> u64 {
+    value as u64
+}
+
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn capture_anchored_entry(parent: &AnchoredParent) -> Result<CapturedEntry> {
     let Some(before) = fstatat_nofollow(parent)? else {
@@ -5693,7 +5748,7 @@ fn capture_anchored_entry(parent: &AnchoredParent) -> Result<CapturedEntry> {
         let opened = file
             .metadata()
             .wrap_err("failed to inspect anchored vault file")?;
-        if opened.dev() != before.st_dev as u64 || opened.ino() != before.st_ino {
+        if opened.dev() != stat_device_id(before.st_dev) || opened.ino() != before.st_ino {
             return Err(eyre!("anchored vault file changed while it was opened"));
         }
         use std::io::Read as _;
@@ -5853,7 +5908,7 @@ fn directory_fd_identity(fd: &OwnedFd) -> Result<(u64, u64)> {
     }
     // SAFETY: successful fstat initialized the complete structure.
     let stat = unsafe { stat.assume_init() };
-    Ok((stat.st_dev as u64, stat.st_ino))
+    Ok((stat_device_id(stat.st_dev), stat.st_ino))
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -5875,7 +5930,7 @@ fn anchored_entry_identity(entry: &AnchoredParent) -> Result<(u64, u64)> {
     }
     // SAFETY: successful fstatat initialized the structure.
     let stat = unsafe { stat.assume_init() };
-    Ok((stat.st_dev as u64, stat.st_ino))
+    Ok((stat_device_id(stat.st_dev), stat.st_ino))
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]

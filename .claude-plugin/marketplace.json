@@ -1,0 +1,22 @@
+{
+  "name": "remem0",
+  "owner": {
+    "name": "chemonoworld"
+  },
+  "description": "Official local marketplace for remem0 agent integrations.",
+  "plugins": [
+    {
+      "name": "rem-memory",
+      "source": "./plugins/rem-memory",
+      "description": "Safely inspect and manage local-first, Git-backed REM memory vaults.",
+      "version": "0.4.1",
+      "author": {
+        "name": "chemonoworld"
+      },
+      "homepage": "https://github.com/chemonoworld/remem0",
+      "repository": "https://github.com/chemonoworld/remem0",
+      "category": "productivity",
+      "tags": ["memory", "markdown", "git", "second-brain", "rem"]
+    }
+  ]
+}
