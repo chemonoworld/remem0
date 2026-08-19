@@ -3190,7 +3190,7 @@ pub fn git_status(root: &Path) -> Result<Vec<GitStatusEntry>> {
         return Err(git_error("git status", &output));
     }
 
-    Ok(parse_status_z(&output.stdout)
+    let mut entries = parse_status_z(&output.stdout)
         .into_iter()
         .filter(|entry| {
             !is_excluded_relative_str(&entry.path)
@@ -3199,7 +3199,40 @@ pub fn git_status(root: &Path) -> Result<Vec<GitStatusEntry>> {
                     .as_deref()
                     .is_none_or(|path| !is_excluded_relative_str(path))
         })
-        .collect())
+        .collect::<Vec<_>>();
+
+    // Git's porcelain status codes are stable in principle, but the exact
+    // unmerged presentation has differed across Git/platform combinations.
+    // Cross-check the index's authoritative unmerged path list so a merge
+    // conflict can never fall through to an external-change accept path.
+    let unmerged = git_command::in_repository(root)
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .args(["diff", "--name-only", "--diff-filter=U", "-z"])
+        .output()
+        .wrap_err("failed to inspect unmerged Git paths")?;
+    if !unmerged.status.success() {
+        return Err(git_error("git diff unmerged paths", &unmerged));
+    }
+    let unmerged_paths = unmerged
+        .stdout
+        .split(|byte| *byte == 0)
+        .filter(|path| !path.is_empty())
+        .map(|path| String::from_utf8_lossy(path).to_string())
+        .filter(|path| !is_excluded_relative_str(path))
+        .collect::<BTreeSet<_>>();
+    for path in unmerged_paths {
+        if !entries
+            .iter()
+            .any(|entry| entry.is_unmerged() && entry.path == path)
+        {
+            entries.push(GitStatusEntry {
+                code: "UU".to_string(),
+                path,
+                original_path: None,
+            });
+        }
+    }
+    Ok(entries)
 }
 
 pub fn is_github_or_gitlab_remote(remote: &str) -> bool {
