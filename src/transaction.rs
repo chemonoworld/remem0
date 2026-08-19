@@ -5666,6 +5666,16 @@ fn stat_identity_equal(left: &libc::stat, right: &libc::stat) -> bool {
         && left.st_ctime_nsec == right.st_ctime_nsec
 }
 
+#[cfg(target_os = "linux")]
+fn stat_device_id(value: libc::dev_t) -> u64 {
+    value
+}
+
+#[cfg(target_os = "macos")]
+fn stat_device_id(value: libc::dev_t) -> u64 {
+    value as u64
+}
+
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn capture_anchored_entry(parent: &AnchoredParent) -> Result<CapturedEntry> {
     let Some(before) = fstatat_nofollow(parent)? else {
@@ -5693,7 +5703,7 @@ fn capture_anchored_entry(parent: &AnchoredParent) -> Result<CapturedEntry> {
         let opened = file
             .metadata()
             .wrap_err("failed to inspect anchored vault file")?;
-        if opened.dev() != before.st_dev as u64 || opened.ino() != before.st_ino {
+        if opened.dev() != stat_device_id(before.st_dev) || opened.ino() != before.st_ino {
             return Err(eyre!("anchored vault file changed while it was opened"));
         }
         use std::io::Read as _;
@@ -5853,7 +5863,7 @@ fn directory_fd_identity(fd: &OwnedFd) -> Result<(u64, u64)> {
     }
     // SAFETY: successful fstat initialized the complete structure.
     let stat = unsafe { stat.assume_init() };
-    Ok((stat.st_dev as u64, stat.st_ino))
+    Ok((stat_device_id(stat.st_dev), stat.st_ino))
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -5875,7 +5885,7 @@ fn anchored_entry_identity(entry: &AnchoredParent) -> Result<(u64, u64)> {
     }
     // SAFETY: successful fstatat initialized the structure.
     let stat = unsafe { stat.assume_init() };
-    Ok((stat.st_dev as u64, stat.st_ino))
+    Ok((stat_device_id(stat.st_dev), stat.st_ino))
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
