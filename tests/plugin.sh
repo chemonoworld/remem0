@@ -61,6 +61,15 @@ assert (skill_root / "SKILL.md").is_file()
 assert (skill_root / "agents/openai.yaml").is_file()
 assert not (root / "skills/rem-memory/SKILL.md").exists()
 
+skill_text = (skill_root / "SKILL.md").read_text(encoding="utf-8")
+for marker in (
+    "rem approval status",
+    "--approval-key",
+    ".rem/recovery-conflicts/",
+    ".rem/retained-quarantines/",
+):
+    assert marker in skill_text, f"merged safety guidance is missing: {marker}"
+
 for path in (skill_root, codex_manifest_path.parent, claude_manifest_path.parent):
     for child in path.rglob("*"):
         assert not child.is_symlink(), f"plugin payload contains symlink: {child}"

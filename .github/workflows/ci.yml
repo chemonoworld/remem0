@@ -55,3 +55,7 @@ jobs:
       - name: Test installer
         shell: bash
         run: bash tests/install.sh
+
+      - name: Test plugin manifests
+        shell: bash
+        run: bash tests/plugin.sh
