@@ -3207,17 +3207,28 @@ pub fn git_status(root: &Path) -> Result<Vec<GitStatusEntry>> {
     // conflict can never fall through to an external-change accept path.
     let unmerged = git_command::in_repository(root)
         .env("GIT_OPTIONAL_LOCKS", "0")
-        .args(["diff", "--name-only", "--diff-filter=U", "-z"])
+        // `ls-files -u` reads the index's unmerged stages directly and does
+        // not perform the platform-dependent worktree refresh that `git
+        // diff --diff-filter=U` may trigger.
+        .args(["ls-files", "-u", "-z"])
         .output()
         .wrap_err("failed to inspect unmerged Git paths")?;
     if !unmerged.status.success() {
-        return Err(git_error("git diff unmerged paths", &unmerged));
+        return Err(git_error("git ls-files unmerged paths", &unmerged));
     }
     let unmerged_paths = unmerged
         .stdout
         .split(|byte| *byte == 0)
         .filter(|path| !path.is_empty())
-        .map(|path| String::from_utf8_lossy(path).to_string())
+        .filter_map(|entry| {
+            // `ls-files -u -z` emits `<mode> <object> <stage>\t<path>`.
+            // Keep only the path; malformed records are ignored here and
+            // remain visible through the normal porcelain status parser.
+            std::str::from_utf8(entry)
+                .ok()
+                .and_then(|record| record.split_once('\t'))
+                .map(|(_, path)| path.to_string())
+        })
         .filter(|path| !is_excluded_relative_str(path))
         .collect::<BTreeSet<_>>();
     for path in unmerged_paths {
@@ -3398,7 +3409,8 @@ fn validate_external_resolution(
         ));
     }
     let confirmed = capture_approved_baseline(root)?;
-    if confirmed != resolved || git_status(root)? != remaining {
+    let confirmed_status = git_status(root)?;
+    if confirmed != resolved || confirmed_status != remaining {
         return Err(eyre!(
             "vault or Git state changed after external-change resolution"
         ));
