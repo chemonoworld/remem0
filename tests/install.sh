@@ -89,7 +89,7 @@ run_installer() {
     PATH=$fake_bin:$PATH \
     FAKE_CARGO_LOG=$fake_cargo_log \
     FAKE_CARGO_INSTALL_ROOT=$fake_install_root \
-    "$repo_root/scripts/install.sh" "$@"
+    "$repo_root/scripts/install.sh" --no-hooks "$@"
 }
 
 assert_no_installer_residue() {
@@ -139,7 +139,7 @@ HOME=$test_home \
   FAKE_CARGO_LOG=$fake_cargo_log \
   FAKE_CARGO_INSTALL_ROOT=$fake_install_root \
   FAKE_CARGO_MUTATE_FILE=$claude_root/skills/rem-memory/SKILL.md \
-  "$repo_root/scripts/install.sh" >"$temporary_root/revalidation.out" 2>&1 || race_code=$?
+  "$repo_root/scripts/install.sh" --no-hooks >"$temporary_root/revalidation.out" 2>&1 || race_code=$?
 [ "$race_code" -eq 1 ] || fail "a skill changed after preflight was overwritten"
 grep -F "changed after preflight" "$claude_root/skills/rem-memory/SKILL.md" >/dev/null ||
   fail "the post-preflight skill change was not preserved"
@@ -154,7 +154,7 @@ HOME=$test_home \
   FAKE_CARGO_LOG=$fake_cargo_log \
   FAKE_CARGO_INSTALL_ROOT=$fake_install_root \
   FAKE_MV_TERM_AFTER_BACKUP=1 \
-  "$repo_root/scripts/install.sh" --claude-only --force \
+  "$repo_root/scripts/install.sh" --no-hooks --claude-only --force \
   >"$temporary_root/signal.out" 2>&1 || signal_code=$?
 [ "$signal_code" -eq 143 ] || fail "TERM did not produce the expected installer status"
 grep -F "keep after interruption" "$claude_root/skills/rem-memory/SKILL.md" >/dev/null ||
@@ -171,7 +171,7 @@ HOME=$test_home \
   FAKE_CARGO_LOG=$fake_cargo_log \
   FAKE_CARGO_INSTALL_ROOT=$fake_install_root \
   FAKE_RM_TERM_DURING_BACKUP=1 \
-  "$repo_root/scripts/install.sh" --claude-only --force \
+  "$repo_root/scripts/install.sh" --no-hooks --claude-only --force \
   >"$temporary_root/backup-cleanup-signal.out" 2>&1 || cleanup_signal_code=$?
 [ "$cleanup_signal_code" -eq 143 ] ||
   fail "TERM during backup cleanup did not produce the expected status"
@@ -184,7 +184,7 @@ dry_codex="$temporary_root/dry codex"
 HOME=$test_home \
   CLAUDE_CONFIG_DIR=$dry_claude \
   CODEX_HOME=$dry_codex \
-  "$repo_root/scripts/install.sh" --dry-run --skills-only >"$temporary_root/dry-run.out"
+  "$repo_root/scripts/install.sh" --no-hooks --dry-run --skills-only >"$temporary_root/dry-run.out"
 [ ! -e "$dry_claude" ] || fail "dry-run created the Claude target"
 [ ! -e "$dry_codex" ] || fail "dry-run created the Codex target"
 
@@ -195,7 +195,7 @@ while [ "$concurrent_index" -le 8 ]; do
   HOME=$test_home \
     CLAUDE_CONFIG_DIR=$concurrent_root \
     PATH=$fake_bin:$PATH \
-    "$repo_root/scripts/install.sh" --claude-only \
+    "$repo_root/scripts/install.sh" --no-hooks --claude-only \
     >"$temporary_root/concurrent-$concurrent_index.out" 2>&1 &
   concurrent_pids="$concurrent_pids $!"
   concurrent_index=$((concurrent_index + 1))
@@ -213,7 +213,7 @@ mkdir -p "$stale_lock"
 printf '%s\n' 999999999 >"$stale_lock/pid"
 stale_started=$(date +%s)
 if HOME=$test_home CLAUDE_CONFIG_DIR=$stale_root \
-  "$repo_root/scripts/install.sh" --claude-only >"$temporary_root/stale-lock.out" 2>&1; then
+  "$repo_root/scripts/install.sh" --no-hooks --claude-only >"$temporary_root/stale-lock.out" 2>&1; then
   fail "a stale installer lock was accepted"
 fi
 stale_elapsed=$(($(date +%s) - stale_started))
@@ -233,7 +233,7 @@ HOME=$test_home \
   FAKE_CARGO_LOG=$fake_cargo_log \
   FAKE_CARGO_INSTALL_ROOT=$fake_install_root \
   FAKE_CARGO_FAIL=1 \
-  "$repo_root/scripts/install.sh" >"$temporary_root/cargo-failure.out" 2>&1 || failed_code=$?
+  "$repo_root/scripts/install.sh" --no-hooks >"$temporary_root/cargo-failure.out" 2>&1 || failed_code=$?
 [ "$failed_code" -eq 42 ] || fail "cargo failure code was not preserved"
 [ ! -e "$failure_claude/skills/rem-memory" ] ||
   fail "Claude skill was installed after cargo failure"
@@ -253,7 +253,7 @@ HOME=$test_home \
   FAKE_CARGO_INSTALL_ROOT=$fake_install_root \
   FAKE_CARGO_SYMLINK_PATH=$symlink_race_config \
   FAKE_CARGO_SYMLINK_TARGET=$symlink_race_target \
-  "$repo_root/scripts/install.sh" >"$temporary_root/symlink-race.out" 2>&1 ||
+  "$repo_root/scripts/install.sh" --no-hooks >"$temporary_root/symlink-race.out" 2>&1 ||
   symlink_race_code=$?
 [ "$symlink_race_code" -eq 1 ] || fail "a post-preflight symlink swap was accepted"
 [ ! -e "$symlink_race_target/skills/rem-memory" ] ||
@@ -262,13 +262,13 @@ HOME=$test_home \
 wrapper_claude=$temporary_root/wrapper-claude
 wrapper_codex=$temporary_root/wrapper-codex
 HOME=$test_home CLAUDE_CONFIG_DIR=$wrapper_claude CODEX_HOME=$wrapper_codex \
-  "$repo_root/scripts/install-claude-skill.sh" >/dev/null
+  "$repo_root/scripts/install-claude-skill.sh" --no-hooks >/dev/null
 [ -f "$wrapper_claude/skills/rem-memory/SKILL.md" ] ||
   fail "Claude-only wrapper did not install its skill"
 [ ! -e "$wrapper_codex/skills/rem-memory" ] ||
   fail "Claude-only wrapper installed the Codex skill"
 HOME=$test_home CLAUDE_CONFIG_DIR=$wrapper_claude CODEX_HOME=$wrapper_codex \
-  "$repo_root/scripts/install-codex-skill.sh" >/dev/null
+  "$repo_root/scripts/install-codex-skill.sh" --no-hooks >/dev/null
 [ -f "$wrapper_codex/skills/rem-memory/SKILL.md" ] ||
   fail "Codex-only wrapper did not install its skill"
 
@@ -278,7 +278,7 @@ mkdir -p "$outside_target" "$symlink_claude/skills"
 printf '%s\n' "outside" >"$outside_target/keep"
 ln -s "$outside_target" "$symlink_claude/skills/rem-memory"
 if HOME=$test_home CLAUDE_CONFIG_DIR=$symlink_claude \
-  "$repo_root/scripts/install.sh" --claude-only >"$temporary_root/symlink.out" 2>&1; then
+  "$repo_root/scripts/install.sh" --no-hooks --claude-only >"$temporary_root/symlink.out" 2>&1; then
   fail "symlinked skill destination was accepted"
 fi
 grep -Fx "outside" "$outside_target/keep" >/dev/null ||
@@ -287,20 +287,20 @@ grep -Fx "outside" "$outside_target/keep" >/dev/null ||
 symlink_config=$temporary_root/symlink-config
 ln -s "$outside_target" "$symlink_config"
 HOME=$test_home CLAUDE_CONFIG_DIR=$symlink_config \
-  "$repo_root/scripts/install.sh" --claude-only >"$temporary_root/symlink-ancestor.out"
+  "$repo_root/scripts/install.sh" --no-hooks --claude-only >"$temporary_root/symlink-ancestor.out"
 diff -qr "$repo_root/skills/rem-memory" "$outside_target/skills/rem-memory" >/dev/null ||
   fail "symlinked configuration root was not resolved safely"
 grep -Fx "outside" "$outside_target/keep" >/dev/null ||
   fail "symlinked configuration root changed an unrelated file"
 
-if "$repo_root/scripts/install.sh" --binary-only --skills-only >/dev/null 2>&1; then
+if "$repo_root/scripts/install.sh" --no-hooks --binary-only --skills-only >/dev/null 2>&1; then
   fail "conflicting component selections were accepted"
 fi
-if "$repo_root/scripts/install.sh" --unknown >/dev/null 2>&1; then
+if "$repo_root/scripts/install.sh" --no-hooks --unknown >/dev/null 2>&1; then
   fail "unknown option was accepted"
 fi
 if HOME=$test_home CLAUDE_CONFIG_DIR=relative/path \
-  "$repo_root/scripts/install.sh" --claude-only >/dev/null 2>&1; then
+  "$repo_root/scripts/install.sh" --no-hooks --claude-only >/dev/null 2>&1; then
   fail "relative target path was accepted"
 fi
 
@@ -308,19 +308,19 @@ overlap_root=$temporary_root/overlap
 if HOME=$test_home \
   CLAUDE_CONFIG_DIR=$overlap_root \
   CODEX_HOME=$overlap_root/skills/rem-memory \
-  "$repo_root/scripts/install.sh" --skills-only >"$temporary_root/overlap.out" 2>&1; then
+  "$repo_root/scripts/install.sh" --no-hooks --skills-only >"$temporary_root/overlap.out" 2>&1; then
   fail "overlapping Claude and Codex skill destinations were accepted"
 fi
 [ ! -e "$overlap_root" ] || fail "overlap preflight wrote to a target"
 
 if HOME=$test_home CLAUDE_CONFIG_DIR=$repo_root/skills/rem-memory \
-  "$repo_root/scripts/install.sh" --claude-only >"$temporary_root/source-descendant.out" 2>&1; then
+  "$repo_root/scripts/install.sh" --no-hooks --claude-only >"$temporary_root/source-descendant.out" 2>&1; then
   fail "a skill destination inside its source was accepted"
 fi
 [ ! -e "$repo_root/skills/rem-memory/skills" ] ||
   fail "source-overlap preflight modified the repository skill"
 if HOME=$test_home CLAUDE_CONFIG_DIR=$repo_root \
-  "$repo_root/scripts/install.sh" --claude-only >"$temporary_root/source-ancestor.out" 2>&1; then
+  "$repo_root/scripts/install.sh" --no-hooks --claude-only >"$temporary_root/source-ancestor.out" 2>&1; then
   fail "a skills root containing its source was accepted"
 fi
 
@@ -328,7 +328,7 @@ no_search_root=$temporary_root/no-search
 mkdir -p "$no_search_root"
 chmod 200 "$no_search_root"
 if HOME=$test_home CLAUDE_CONFIG_DIR=$no_search_root/claude \
-  "$repo_root/scripts/install.sh" --claude-only >"$temporary_root/no-search.out" 2>&1; then
+  "$repo_root/scripts/install.sh" --no-hooks --claude-only >"$temporary_root/no-search.out" 2>&1; then
   chmod 700 "$no_search_root"
   fail "a non-searchable target parent was accepted"
 fi
@@ -338,7 +338,7 @@ case_alias_repo=$(printf '%s\n' "$repo_root" | sed 's#/Users/#/users/#')
 if [ "$case_alias_repo" != "$repo_root" ] && [ -d "$case_alias_repo" ]; then
   if [ "$case_alias_repo" -ef "$repo_root" ]; then
     if HOME=$test_home CLAUDE_CONFIG_DIR=$case_alias_repo/skills/rem-memory \
-      "$repo_root/scripts/install.sh" --claude-only >"$temporary_root/source-case-alias.out" 2>&1; then
+      "$repo_root/scripts/install.sh" --no-hooks --claude-only >"$temporary_root/source-case-alias.out" 2>&1; then
       fail "a case-aliased destination inside its source was accepted"
     fi
   fi

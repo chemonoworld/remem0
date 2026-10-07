@@ -377,6 +377,19 @@ fn parse_memory_document(path: &Path, raw: &str) -> Result<Memory> {
 }
 
 fn prepared_memories(workspace: &Workspace, include_archived: bool) -> Result<Vec<Memory>> {
+    read_prepared_memories(workspace, include_archived, false)
+}
+
+/// Automatic session writers cannot treat a malformed source file as an absent identity.
+pub fn prepared_memories_strict(workspace: &Workspace) -> Result<Vec<Memory>> {
+    read_prepared_memories(workspace, true, true)
+}
+
+fn read_prepared_memories(
+    workspace: &Workspace,
+    include_archived: bool,
+    strict: bool,
+) -> Result<Vec<Memory>> {
     let short = workspace.short_dir();
     let long = workspace.long_dir();
     let archive = workspace.archive_dir();
@@ -391,6 +404,9 @@ fn prepared_memories(workspace: &Workspace, include_archived: bool) -> Result<Ve
         }
         let raw = match std::str::from_utf8(&raw) {
             Ok(raw) => raw,
+            Err(err) if strict => {
+                return Err(err).wrap_err_with(|| format!("invalid memory {}", path.display()));
+            }
             Err(_) => {
                 output::warning(format!(
                     "{}: Prepared memory is not valid UTF-8",
@@ -401,6 +417,7 @@ fn prepared_memories(workspace: &Workspace, include_archived: bool) -> Result<Ve
         };
         match parse_memory_document(&path, raw) {
             Ok(memory) => memories.push(memory),
+            Err(err) if strict => return Err(err),
             Err(err) => output::warning(format!("{}: {err}", path.display())),
         }
     }

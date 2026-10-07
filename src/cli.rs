@@ -47,6 +47,7 @@ const COMMAND_CATEGORIES: &[CommandCategory] = &[
             "supersede",
             "promote",
             "delete",
+            "session",
         ],
     },
     CommandCategory {
@@ -175,6 +176,11 @@ pub enum Command {
     },
     #[command(about = "Add a short-term or long-term memory.")]
     Add(MemoryWriteArgs),
+    #[command(about = "Maintain automatic coding-session progress memories.")]
+    Session {
+        #[command(subcommand)]
+        command: SessionCommand,
+    },
     #[command(about = "List memories.")]
     List(ListArgs),
     #[command(about = "Show one memory by id or unique prefix.")]
@@ -218,6 +224,51 @@ pub enum Command {
         #[command(subcommand)]
         command: ConfigCommand,
     },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum SessionCommand {
+    #[command(about = "Create or update one session snapshot after a completed turn.")]
+    Upsert(SessionUpsertArgs),
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+pub enum SessionClient {
+    Codex,
+    ClaudeCode,
+}
+
+impl SessionClient {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Codex => "codex",
+            Self::ClaudeCode => "claude-code",
+        }
+    }
+}
+
+#[derive(Debug, Args)]
+pub struct SessionUpsertArgs {
+    #[arg(long, value_enum)]
+    pub client: SessionClient,
+    #[arg(long)]
+    pub session_id: String,
+    #[arg(long)]
+    pub turn_id: String,
+    #[arg(long, value_parser = clap::value_parser!(u64).range(1..=i64::MAX as u64))]
+    pub observed_at: u64,
+    #[arg(long)]
+    pub cwd: PathBuf,
+    #[arg(long, help = "UTF-8 Markdown progress file, or - to read stdin.")]
+    pub progress_file: PathBuf,
+    #[arg(long, help = "Use this profile without changing the active profile.")]
+    pub profile: Option<String>,
+    #[arg(
+        long,
+        value_parser = parse_absolute_path,
+        help = "Expected canonical vault root; refuse a profile redirected since capture."
+    )]
+    pub expected_root: Option<PathBuf>,
 }
 
 #[derive(Debug, Args)]

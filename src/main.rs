@@ -16,6 +16,7 @@ mod policy;
 mod review;
 mod search;
 mod semantic;
+mod session;
 mod transaction;
 mod tui;
 mod vector;
@@ -62,6 +63,9 @@ fn run() -> Result<()> {
         Command::Init(args) => run_init(store, args),
         Command::Profile { command } => run_profile_command(store, command),
         Command::Approval { command } => run_approval_command(&store, command),
+        Command::Session { command } => match command {
+            cli::SessionCommand::Upsert(args) => session::upsert(&store, args),
+        },
         Command::Add(args) => {
             let workspace = active_workspace(&store)?;
             validate_mutation_workspace(&workspace)?;

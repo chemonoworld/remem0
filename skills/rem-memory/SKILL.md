@@ -31,7 +31,8 @@ mutations.
 
 - Run a mutating command only when the user explicitly asks to remember or
   change durable vault content. Ordinary task work does not authorize a memory
-  write.
+  write. A user-enabled session hook is standing authorization for its managed
+  session checkpoint; it does not authorize unrelated memory changes.
 - Prefer `rem review --non-interactive <markdown>` when the user wants a
   proposed memory evaluated without writing it.
 - Use `rem add --short` or `rem add --long` for new content. Follow the vault's
@@ -55,6 +56,29 @@ mutations.
   digest.
 - Never store credentials, private keys, seed phrases, access tokens, or other
   secrets in a memory.
+
+## Automatic session checkpoints
+
+When installed with session hooks, Claude Code and Codex run
+`scripts/session-hook.py` after each completed main-agent turn. The hook uses
+`rem session upsert` to maintain one short-term, session-scoped memory per client
+and session, recording the current device, working directory, turn identity,
+and excerpts of the latest request and final response. Do not call it again
+from the agent just because a turn ended. It does not run a summarizing model
+or collect tool outputs or reasoning. Common credential patterns are redacted;
+keep secrets out of final responses.
+
+The hook follows the active profile at capture time and pins queued events to
+that profile and vault. Duplicate or older events are no-ops. Dirty vaults,
+critical targets, and archive/supersede decisions are never overridden. Failed
+deliveries remain in `${REM_HOME:-$HOME/.rem}/hooks/pending` and are retried on
+the next turn. To diagnose, use `rem doctor`; after resolving the reported
+cause, retry through the installed script with `--client codex --flush` (or
+`--client claude-code --flush`). Do not edit the queue to bypass a rejection.
+
+Set `REM_HOOK_DISABLED=1` in the client environment to suspend capture. Read
+the project's `docs/local-deployment.md` when changing hook installation or
+running deployment verification.
 
 ## Process semantic conflicts in human-decided batches
 

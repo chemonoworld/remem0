@@ -10,7 +10,7 @@ usage() {
   cat <<EOF
 Usage: $program_name [OPTIONS]
 
-Install the rem binary and the rem-memory skill for Claude Code and Codex.
+Install rem, the rem-memory skills, and turn-end hooks for Claude Code and Codex.
 
 Options:
   --force        replace a different existing rem-memory skill
@@ -19,11 +19,13 @@ Options:
   --skills-only  install both agent skills without the binary
   --claude-only  install only the Claude Code skill
   --codex-only   install only the Codex skill
+  --no-hooks     install selected skills without changing client hooks
   -h, --help     show this help
 
 Target overrides:
   CLAUDE_CONFIG_DIR  defaults to \$HOME/.claude
   CODEX_HOME         defaults to \$HOME/.codex
+  REM_HOOK_REM_BIN    override the absolute rem binary bound to hooks
 EOF
 }
 
@@ -105,6 +107,7 @@ selection=all
 selection_seen=0
 force_install=0
 dry_run=0
+install_hooks=1
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
@@ -113,6 +116,9 @@ while [ "$#" -gt 0 ]; do
       ;;
     --dry-run)
       dry_run=1
+      ;;
+    --no-hooks)
+      install_hooks=0
       ;;
     --binary-only|--skills-only|--claude-only|--codex-only)
       [ "$selection_seen" -eq 0 ] || die "choose only one component-selection option"
@@ -416,6 +422,53 @@ if [ "$install_claude" -eq 1 ] && [ "$install_codex" -eq 1 ]; then
   fi
 fi
 
+run_hook_helper() {
+  hook_mode=$1
+  hook_check_binary=${2:-0}
+  set -- "$repo_root/scripts/install-hooks.py" --rem-bin "$hook_rem_binary"
+  if [ "$install_binary" -eq 0 ] || [ "$hook_check_binary" -eq 1 ]; then
+    set -- "$@" --check-binary
+  fi
+  if [ "$install_claude" -eq 1 ]; then
+    set -- "$@" --claude-root "${claude_skills_root%/skills}"
+  fi
+  if [ "$install_codex" -eq 1 ]; then
+    set -- "$@" --codex-root "${codex_skills_root%/skills}"
+  fi
+  if [ -n "$hook_mode" ]; then
+    set -- "$@" "$hook_mode"
+  fi
+  "$hook_python" "$@"
+}
+
+if [ "$install_hooks" -eq 1 ] &&
+  { [ "$install_claude" -eq 1 ] || [ "$install_codex" -eq 1 ]; }; then
+  hook_python=$(command -v python3) || die "Python 3.11 or newer is required for turn-end hooks; use --no-hooks to skip"
+  "$hook_python" -c 'import sys; sys.exit(sys.version_info < (3, 11))' ||
+    die "Python 3.11 or newer is required for turn-end hooks; use --no-hooks to skip"
+  if [ -n "${REM_HOOK_REM_BIN:-}" ]; then
+    hook_rem_binary=$REM_HOOK_REM_BIN
+    case "$hook_rem_binary" in
+      /*) ;;
+      *) die "REM_HOOK_REM_BIN must be an absolute path" ;;
+    esac
+  elif [ "$install_binary" -eq 0 ] && command -v rem >/dev/null 2>&1; then
+    hook_rem_binary=$(command -v rem)
+  else
+    hook_cargo_root=${CARGO_INSTALL_ROOT:-${CARGO_HOME:-$user_home/.cargo}}
+    hook_rem_binary=$hook_cargo_root/bin/rem
+  fi
+  hook_rem_binary=$("$hook_python" -c 'from pathlib import Path; import sys; print(Path(sys.argv[1]).absolute())' "$hook_rem_binary")
+  if [ "$install_binary" -eq 0 ]; then
+    [ -f "$hook_rem_binary" ] && [ -x "$hook_rem_binary" ] ||
+      die "hook rem binary is not executable: $hook_rem_binary; install the binary or set REM_HOOK_REM_BIN"
+  fi
+  # Validate all selected client configs before Cargo or either skill changes.
+  run_hook_helper --preflight
+else
+  install_hooks=0
+fi
+
 if [ "$dry_run" -eq 1 ]; then
   if [ "$install_binary" -eq 1 ]; then
     echo "binary: $repo_root/scripts/install-local.sh"
@@ -426,11 +479,18 @@ if [ "$dry_run" -eq 1 ]; then
   if [ "$install_codex" -eq 1 ]; then
     echo "Codex skill: $codex_skills_root/$skill_name"
   fi
+  if [ "$install_hooks" -eq 1 ]; then
+    run_hook_helper --dry-run
+  fi
   exit 0
 fi
 
 if [ "$install_binary" -eq 1 ]; then
   "$repo_root/scripts/install-local.sh"
+fi
+
+if [ "$install_hooks" -eq 1 ]; then
+  run_hook_helper --preflight 1
 fi
 
 install_skill() {
@@ -531,6 +591,10 @@ if [ "$install_claude" -eq 1 ]; then
 fi
 if [ "$install_codex" -eq 1 ]; then
   install_skill "$codex_skills_root" "Codex"
+fi
+
+if [ "$install_hooks" -eq 1 ]; then
+  run_hook_helper ''
 fi
 
 echo "rem installation complete"

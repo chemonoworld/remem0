@@ -262,6 +262,33 @@ changes. Destructive restore additionally requires
 critical memories require one exact `--approve-critical commit:<memory-id>` per
 source, including when a critical tag was removed or the file was deleted.
 
+### Automatic coding-session memory
+
+`./scripts/install.sh` installs the `rem-memory` skill and native turn-end
+`Stop` hooks for Claude Code and Codex. Each client/session gets one short-term,
+session-scoped memory containing its current device, working directory, turn
+identity, latest request, and latest final response. Later turns update the
+same memory; Git retains the previous checkpoints. Known duplicate completions
+and older events do not overwrite newer progress. Stop-hook continuations can
+update the same session with the final revised response.
+
+The hook uses the ordinary REM transaction boundary through:
+
+```sh
+rem session upsert --client codex --session-id session-123 \
+  --turn-id completion-456 --observed-at 1788739200000 \
+  --cwd /absolute/project --progress-file /tmp/progress.md
+```
+
+`--progress-file -` reads stdin; `--profile NAME` selects a profile without
+changing the active profile. Session state and processed completion hashes
+live in the memory's versioned TOML block, so they travel with Git. Hooks queue
+failed deliveries locally and leave unrelated edits and protected memories
+intact. They do not run a summarizing model or store tool output/reasoning.
+
+See [local deployment](docs/local-deployment.md) for installation, native Codex
+hook trust, disabling capture, replaying pending events, and live CLI tests.
+
 ### Device labels and upgrades
 
 REM 0.4.1 adds a `Rem-Device` trailer to every REM-created commit. The value is
